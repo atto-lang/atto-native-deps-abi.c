@@ -1,0 +1,23 @@
+WARN = -Wall -Wextra -Werror -Iinclude
+C = $(CC) -std=c17 $(WARN) -O2 $(EXTRA)
+ARCH = $(shell uname -m)
+.PHONY: all test sanitize
+all:
+	mkdir -p build
+	$(C) src/abi.c tools/host.c -ldl -o build/host
+	$(C) -shared -fPIC examples/math.c -o build/math.so
+	$(CXX) -std=c++17 $(WARN) -shared -fPIC examples/checked.cpp -o build/checked.so
+	$(C) -shared -fPIC examples/bits.c examples/$(ARCH).S -o build/bits.so
+test: all
+	$(C) -DATTO_STATIC_ONLY src/abi.c tests/static.c examples/math.c -o build/static
+	./build/static
+	$(C) -DATTO_TENANT_ONLY src/abi.c tests/static.c -o build/tenant
+	./build/tenant
+	! nm -u build/tenant | grep -E 'dlopen|dlsym|dlclose'
+	$(C) -shared -fPIC tests/probe.c -o build/probe.so
+	$(C) src/abi.c tests/deny.c -ldl -o build/deny
+	./build/deny
+	rc=0; ./build/deny positive || rc=$$?; test $$rc = 99
+	python3 tests/packages.py
+sanitize:
+	$(MAKE) test EXTRA="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -no-pie"

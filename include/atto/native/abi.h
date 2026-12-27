@@ -1,0 +1,50 @@
+#ifndef ATTO_NATIVE_ABI_H
+#define ATTO_NATIVE_ABI_H
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define ATTO_DEP_MAJOR 1u
+#define ATTO_DEP_MINOR 0u
+#define ATTO_DEP_I64_I64_TO_I64 1u
+#define ATTO_DEP_LIMIT 256u
+
+typedef int32_t (*atto_binary_v1)(int64_t, int64_t, int64_t *);
+typedef struct {
+    const char *name;
+    uint32_t signature;
+    uint32_t flags; /* reserved, must be zero */
+    atto_binary_v1 invoke;
+} atto_export_v1;
+
+typedef struct {
+    uint32_t major, minor, struct_size, count;
+    const char *name;
+    const atto_export_v1 *exports;
+} atto_module_v1;
+
+typedef const atto_module_v1 *(*atto_query_v1)(void);
+const atto_module_v1 *atto_dep_query_v1(void);
+
+enum { ATTO_REGULAR = 1, ATTO_TENANT = 2 };
+enum {
+    ATTO_OK, ATTO_DENIED, ATTO_INVALID, ATTO_LOAD_ERROR,
+    ATTO_BAD_ABI, ATTO_MISSING, ATTO_CALL_ERROR
+};
+
+/* Created exclusively by the trusted host. fd is a borrowed sealed Linux
+   memfd containing the approved artifact. Static calls use the bound query. */
+typedef struct {
+    uint32_t profile, allow_native;
+    const char *package;
+    int fd;
+    atto_query_v1 linked;
+} atto_grant_v1;
+
+int32_t atto_call_static(const atto_grant_v1 *, const char *, int64_t, int64_t, int64_t *);
+int32_t atto_call_dynamic(const atto_grant_v1 *, const char *, int64_t, int64_t, int64_t *);
+#ifdef __cplusplus
+}
+#endif
+#endif

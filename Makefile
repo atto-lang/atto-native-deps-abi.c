@@ -20,6 +20,7 @@ test: all
 	./build/deny
 	rc=0; ./build/deny positive || rc=$$?; test $$rc = 99
 	sh tests/pinned.sh
+	sh tests/bind.sh
 	python3 tests/packages.py
 sanitize:
 	$(MAKE) test EXTRA="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -no-pie"

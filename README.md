@@ -130,3 +130,18 @@ The result is a signed 64-bit integer and is written only on success.
 This is a trusted foreign-code contract. There is no runtime enforcement
 of pointer retention inside C. Do not send raw pointers to the package helper,
 another actor or a tenant. The CLI and Node source profile remain scalar.
+
+## SQLite and zstd integration example
+
+Install the SQLite and zstd development packages and run `make archive`.
+The archive adapter compresses a deterministic binary payload, inserts it in
+an in-memory SQLite transaction, reads and decompresses the stored blob,
+compares every byte and commits. It returns the verified length. Inputs are
+1 through 1048576 bytes and compression levels 1 through 9. The adapter owns
+all allocations, statements and the connection for one synchronous call.
+The tests force rollback after insert and after corrupting a stored blob.
+
+The host must trust the system SQLite and zstd shared libraries. The package
+digest pins only archive.so. No database survives the invocation. See
+examples/archive/main.atto for the scalar guest and the native-deps directory
+in atto-source.llvm for the cross-repository qualification script.

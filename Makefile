@@ -29,3 +29,11 @@ test: all
 	python3 tests/packages.py
 sanitize:
 	$(MAKE) test EXTRA="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -no-pie"
+
+# Optional real-library qualification. Requires SQLite and zstd development files.
+ARCHIVE_LIBS ?= -lsqlite3 -lzstd
+.PHONY: archive
+archive: all
+	$(C) $(CPPFLAGS) -fPIC -shared examples/archive/archive.c -Wl,-z,defs $(ARCHIVE_LIBS) -o build/archive.so
+	$(C) $(CPPFLAGS) -DATTO_STATIC_ONLY tests/archive.c src/abi.c $(ARCHIVE_LIBS) -o build/archive-test
+	./build/archive-test

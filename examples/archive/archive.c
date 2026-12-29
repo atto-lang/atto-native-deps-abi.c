@@ -14,26 +14,28 @@ static int32_t roundtrip(int64_t length, int64_t level, int64_t *out) {
     if (ZSTD_isError(capacity) || capacity > INT_MAX) return 1;
     sqlite3 *db = NULL;
     sqlite3_stmt *stmt = NULL;
-    unsigned char *plain = malloc(n), *packed = malloc(capacity), *restored = malloc(n);
+    unsigned char *plain = NULL, *packed = NULL, *restored = NULL;
     int ok = 0;
-    if (!plain || !packed || !restored) goto cleanup;
+    int transaction_started = 0;
+    plain = malloc(n);
+    if (!plain) goto cleanup;
+    packed = malloc(capacity);
+    if (!packed) goto cleanup;
+    restored = malloc(n);
+    if (!restored) goto cleanup;
     for (size_t i = 0; i < n; ++i) plain[i] = (unsigned char)(i ^ (i >> 8));
     size_t size = ZSTD_compress(packed, capacity, plain, n, (int)level);
     if (ZSTD_isError(size) || size > capacity) goto cleanup;
     if (sqlite3_open(":memory:", &db) != SQLITE_OK) goto cleanup;
     if (sqlite3_exec(db, "CREATE TABLE payload(data BLOB NOT NULL); BEGIN", NULL, NULL, NULL)
         != SQLITE_OK) goto cleanup;
+    transaction_started = 1;
     if (sqlite3_prepare_v2(db, "INSERT INTO payload VALUES(?)", -1, &stmt, NULL) != SQLITE_OK ||
         sqlite3_bind_blob(stmt, 1, packed, (int)size, SQLITE_STATIC) != SQLITE_OK ||
         sqlite3_step(stmt) != SQLITE_DONE) goto cleanup;
     int status = sqlite3_finalize(stmt);
     stmt = NULL;
     if (status != SQLITE_OK) goto cleanup;
-#ifdef ARCHIVE_TEST
-    if (fail_after_insert) goto cleanup;
-    if (corrupt_row && sqlite3_exec(db, "UPDATE payload SET data=zeroblob(length(data))",
-                                   NULL, NULL, NULL) != SQLITE_OK) goto cleanup;
-#endif
     if (sqlite3_prepare_v2(db, "SELECT data FROM payload", -1, &stmt, NULL) != SQLITE_OK ||
         sqlite3_step(stmt) != SQLITE_ROW) goto cleanup;
     const void *blob = sqlite3_column_blob(stmt, 0);
@@ -50,14 +52,10 @@ static int32_t roundtrip(int64_t length, int64_t level, int64_t *out) {
 cleanup:
     if (stmt && sqlite3_finalize(stmt) != SQLITE_OK) ok = 0;
     if (db) {
-        if (!sqlite3_get_autocommit(db)) {
+        /* A failed open may still supply a handle. Only close it. */
+        if (transaction_started && !sqlite3_get_autocommit(db)) {
             ok = 0;
-            int rollback = sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
-#ifdef ARCHIVE_TEST
-            if (rollback == SQLITE_OK && sqlite3_get_autocommit(db)) ++rollbacks;
-#else
-            (void)rollback;
-#endif
+            (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
         }
         if (sqlite3_close(db) != SQLITE_OK) ok = 0;
     }

@@ -145,3 +145,25 @@ The host must trust the system SQLite and zstd shared libraries. The package
 digest pins only archive.so. No database survives the invocation. See
 examples/archive/main.atto for the scalar guest and the native-deps directory
 in atto-source.llvm for the cross-repository qualification script.
+
+## Persistent archive fixture
+
+Run `make persistent` with SQLite 3.31+ and zstd development files. This
+builds archive_store.so and tests the database adapter. The operator must
+supply a stable private working directory (owned by the effective user with
+mode 0700), separate from the package store. SQLite uses events.db there.
+The directory and database must remain under exclusive trusted control.
+
+The append.atto example writes a deterministic byte pattern compressed with
+zstd and returns the committed row ID. The verify.atto example checks row 1
+from a fresh helper. These examples do not accept arbitrary SQL or paths.
+Each call owns a connection for its duration. A process-local generation
+counter detects stale handles within the loaded adapter. Each committed row
+persists across process restarts. No connection or pointer crosses the ABI.
+If cancellation races commit, check the database before retrying. Repeating
+an append can create another row.
+
+Tests cover stale and double release, generation exhaustion, an occupied slot,
+bad ownership boundaries, corrupted blobs, transaction rollback and reopen.
+Use only trusted database files. It does not isolate
+untrusted native code or authenticate SQL schemas or the underlying libraries.

@@ -37,3 +37,9 @@ archive: all
 	$(C) $(CPPFLAGS) -fPIC -shared examples/archive/archive.c -Wl,-z,defs $(ARCHIVE_LIBS) -o build/archive.so
 	$(C) $(CPPFLAGS) -DATTO_STATIC_ONLY tests/archive.c src/abi.c $(ARCHIVE_LIBS) -o build/archive-test
 	./build/archive-test
+
+.PHONY: persistent
+persistent: all
+	$(C) $(CPPFLAGS) -fPIC -shared examples/archive/persistent.c -Wl,-z,defs $(ARCHIVE_LIBS) -o build/archive_store.so
+	$(C) $(CPPFLAGS) -DATTO_STATIC_ONLY tests/persistent.c src/abi.c $(ARCHIVE_LIBS) -o build/persistent-test
+	./build/persistent-test

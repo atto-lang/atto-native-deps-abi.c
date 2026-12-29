@@ -1,0 +1,5 @@
+import store from "native:archive_store";
+
+pub fnc main(): int {
+    return store.verify_blocking(1, 4096);
+}

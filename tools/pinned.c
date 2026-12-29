@@ -1,0 +1,107 @@
+#define _GNU_SOURCE
+#include "atto/native/abi.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <openssl/evp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+// Invoke only from a trusted host after graph admission. Store must be private.
+static void fail(const char *message) {
+    fprintf(stderr, "%s\n", message);
+    exit(64);
+}
+
+static int64_t number(const char *s) {
+    char *end;
+    errno = 0;
+    intmax_t n = strtoimax(s, &end, 10);
+    if (errno || end == s || *end || n < INT64_MIN || n > INT64_MAX)
+        fail("invalid integer");
+    return (int64_t)n;
+}
+
+static void copy_file(int from, int to) {
+    unsigned char buf[65536];
+    ssize_t n;
+    while ((n = read(from, buf, sizeof buf)) > 0) {
+        for (ssize_t i = 0; i < n;) {
+            ssize_t written = write(to, buf + i, (size_t)(n - i));
+            if (written <= 0) fail("write failed");
+            i += written;
+        }
+    }
+    if (n < 0) fail("read failed");
+}
+
+static int verified(int input, const char *digest) {
+    struct stat st;
+    if (input < 0 || fstat(input, &st) || !S_ISREG(st.st_mode))
+        fail("expected regular file");
+    int fd = memfd_create("atto-dep", MFD_ALLOW_SEALING | MFD_CLOEXEC);
+    if (fd < 0) fail("memfd unavailable");
+    copy_file(input, fd);
+    close(input);
+    if (fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL)
+        || lseek(fd, 0, SEEK_SET)) fail("could not seal");
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    if (!ctx || EVP_DigestInit_ex(ctx, EVP_sha256(), NULL) != 1) fail("digest init");
+    unsigned char buf[65536], hash[32];
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof buf)) > 0)
+        if (EVP_DigestUpdate(ctx, buf, (size_t)n) != 1) fail("digest update");
+    unsigned int len;
+    if (n < 0 || EVP_DigestFinal_ex(ctx, hash, &len) != 1 || len != 32)
+        fail("digest failed");
+    EVP_MD_CTX_free(ctx);
+    char hex[65];
+    for (size_t i = 0; i < 32; i++) snprintf(hex + i * 2, 3, "%02x", (unsigned)hash[i]);
+    if (strcmp(hex, digest) || lseek(fd, 0, SEEK_SET)) fail("digest mismatch");
+    return fd;
+}
+
+int main(int argc, char **argv) {
+    if ((argc != 8 && argc != 10) || strcmp(argv[1], "regular") ||
+        strcmp(argv[2], argv[3])) return ATTO_DENIED;
+    const char *name = argv[3], *hash = argv[4];
+    if (!*name || strlen(name) > 63 || (*name >= '0' && *name <= '9') ||
+        name[strspn(name, "abcdefghijklmnopqrstuvwxyz_0123456789")] ||
+        strlen(hash) != 64 || strspn(hash, "0123456789abcdef") != 64)
+        fail("invalid grant");
+    int dir = open(argv[5], O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    struct stat st;
+    if (dir < 0 || fstat(dir, &st) || st.st_uid != geteuid() || (st.st_mode & 077))
+        fail("private store required");
+    int flags = O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC;
+    if (argc == 8 && !strcmp(argv[6], "install")) {
+        int fd = verified(open(argv[7], flags), hash);
+        int temp = openat(dir, ".", O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600);
+        if (temp < 0) fail("store requires O_TMPFILE");
+        copy_file(fd, temp);
+        char path[64];
+        snprintf(path, sizeof path, "/proc/self/fd/%d", temp);
+        if (fsync(temp)) fail("sync failed");
+        if (linkat(AT_FDCWD, path, dir, hash, AT_SYMLINK_FOLLOW)) {
+            if (errno != EEXIST) fail("publish failed");
+            close(verified(openat(dir, hash, flags), hash));
+        }
+        close(temp);
+        close(fd);
+        close(dir);
+        return 0;
+    }
+    if (argc != 10 || strcmp(argv[6], "call")) fail("invalid command");
+    int64_t a = number(argv[8]), b = number(argv[9]), result;
+    int fd = verified(openat(dir, hash, flags), hash);
+    close(dir);
+    atto_grant_v1 grant = {ATTO_REGULAR, 1, name, fd, NULL};
+    int rc = atto_call_dynamic(&grant, argv[7], a, b, &result);
+    close(fd);
+    if (!rc) printf("%" PRId64 "\n", result);
+    return rc;
+}

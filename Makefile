@@ -3,7 +3,8 @@ C = $(CC) -std=c17 $(WARN) -O2 $(EXTRA)
 ARCH = $(shell uname -m)
 .PHONY: all test sanitize
 all:
-	mkdir -p build
+	@mkdir -p build
+	$(C) src/abi.c tools/pinned.c -ldl -lcrypto -o build/pinned
 	$(C) src/abi.c tools/host.c -ldl -o build/host
 	$(C) -shared -fPIC examples/math.c -o build/math.so
 	$(CXX) -std=c++17 $(WARN) -shared -fPIC examples/checked.cpp -o build/checked.so
@@ -18,6 +19,8 @@ test: all
 	$(C) src/abi.c tests/deny.c -ldl -o build/deny
 	./build/deny
 	rc=0; ./build/deny positive || rc=$$?; test $$rc = 99
+	sh tests/pinned.sh
+	sh tests/bind.sh
 	python3 tests/packages.py
 sanitize:
 	$(MAKE) test EXTRA="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -no-pie"

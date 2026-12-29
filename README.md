@@ -70,3 +70,41 @@ build hooks, and every backend must reject native imports, assembly, prelinked
 images and cached native artifacts in tenant mode. Regular runtimes need
 host-owned grants, generated typed adapters and scheduling for blocking calls.
 Long-lived handles and upgrades need generation leases from atto-native-hotload.c.
+
+## Compiled Linux package helper
+
+Install libcrypto development headers before make. The build/pinned helper
+accepts a grant from a trusted operator or atto-package after graph checks.
+Use a private 0700 directory on a filesystem supporting O_TMPFILE and linkat.
+Supply the SHA-256 from a trusted release for the current architecture.
+
+```sh
+mkdir -p -m 700 build/private
+hash=$(sha256sum build/math.so | cut -d' ' -f1)
+build/pinned regular math math "$hash" build/private install build/math.so
+build/pinned regular math math "$hash" build/private call maximum 42 6
+```
+
+Arguments are profile, granted package, requested package, digest, store and
+operation. This helper trusts its launcher and cannot be exposed to a tenant.
+It checks the sealed snapshot on every call. A conflicting store entry fails
+closed. Only the primary artifact is pinned. The host must separately trust
+its dependencies. The Python examples remain standalone demonstrations.
+
+## Generate a scalar adapter from a C header
+
+Use Node 22+ for generation and make test. Select the exports explicitly.
+The target C compiler checks the resolved declarations. Build only trusted
+headers with strict prototypes and require complete symbol resolution.
+
+```sh
+node tools/bind.mjs math plain.h maximum minimum > build/adapter.c
+cc -Iinclude -Iexamples -std=c17 -Werror -Wstrict-prototypes -fPIC -shared -Wl,-z,defs \
+   build/adapter.c examples/plain.c -o build/generated.so
+```
+
+This handles total C functions of type int64_t(int64_t, int64_t) only.
+The adapter borrows the result slot for one synchronous call. It never stores
+the pointer. Fallible calls, pointer ownership, retained callbacks and C++
+exceptions require handwritten adapters or a future ABI. Never use this tool
+to build headers from tenant projects.

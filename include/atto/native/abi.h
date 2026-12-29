@@ -24,6 +24,25 @@ typedef struct {
     const atto_export_v1 *exports;
 } atto_module_v1;
 
+/* Optional minor 1 extension. The v1.0 prefix and scalar table are unchanged.
+   A view is borrowed, read-only and valid only during the invocation. */
+#define ATTO_DEP_BYTES_MINOR 1u
+#define ATTO_DEP_BYTES_LIMIT (16u * 1024u * 1024u)
+typedef struct {
+    const uint8_t *data;
+    uint64_t length;
+} atto_bytes_v1;
+typedef int32_t (*atto_bytes_fn_v1)(const atto_bytes_v1 *, int64_t *);
+typedef struct {
+    const char *name;
+    atto_bytes_fn_v1 invoke;
+} atto_bytes_export_v1;
+typedef struct {
+    atto_module_v1 base;
+    uint32_t byte_count;
+    const atto_bytes_export_v1 *byte_exports;
+} atto_bytes_module_v1;
+
 typedef const atto_module_v1 *(*atto_query_v1)(void);
 const atto_module_v1 *atto_dep_query_v1(void);
 
@@ -42,6 +61,7 @@ typedef struct {
     atto_query_v1 linked;
 } atto_grant_v1;
 
+int32_t atto_call_bytes(const atto_grant_v1 *, const char *, const atto_bytes_v1 *, int64_t *);
 int32_t atto_call_static(const atto_grant_v1 *, const char *, int64_t, int64_t, int64_t *);
 int32_t atto_call_dynamic(const atto_grant_v1 *, const char *, int64_t, int64_t, int64_t *);
 #ifdef __cplusplus

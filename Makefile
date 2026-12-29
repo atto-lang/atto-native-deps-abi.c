@@ -10,6 +10,11 @@ all:
 	$(CXX) -std=c++17 $(WARN) -shared -fPIC examples/checked.cpp -o build/checked.so
 	$(C) -shared -fPIC examples/bits.c examples/$(ARCH).S -o build/bits.so
 test: all
+	$(C) -shared -fPIC examples/bytes.c -o build/bytes.so
+	$(C) src/abi.c examples/bytes.c tests/bytes.c -ldl -o build/bytes
+	./build/bytes
+	$(C) -DATTO_TENANT_ONLY src/abi.c tests/bytes.c -o build/tenant-bytes
+	./build/tenant-bytes
 	$(C) -DATTO_STATIC_ONLY src/abi.c tests/static.c examples/math.c -o build/static
 	./build/static
 	$(C) -DATTO_TENANT_ONLY src/abi.c tests/static.c -o build/tenant

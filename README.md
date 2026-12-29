@@ -31,8 +31,11 @@ python3 tools/native.py --profile regular --allow-native math --lock build/math.
 ```
 
 Expected output is 42. Try the same call with `--profile tenant` to check denial.
-The local store uses atomic replacement and the call rechecks the digest while
-copying into a private memfd, seals it and passes it to a fresh helper process.
+Both CLI paths use build/pinned, a private store and sealed snapshots.
+Installation never replaces an existing digest. Calls recheck the image hash.
+The helper rejects empty images and enforces a 256 MiB limit even while copying.
+The Linux loader requires the primary image to define the query function itself.
+This check occurs after loading, so transitive code must still be trusted.
 
 ## ABI v1 preview
 
@@ -40,7 +43,7 @@ See [abi.h](include/atto/native/abi.h). Build an adapter with one C linkage
 entry point `atto_dep_query_v1` returning an immutable module descriptor.
 Static hosts can use distinct query function names in the grant. Each table
 has 1–256 uniquely named exports. Package and export identifiers match
-`[a-z_][a-z_0-9]{0,62}`. The only signature so far takes two signed 64-bit
+`[a-z_][a-z_0-9]{0,62}`. The scalar signature takes two signed 64-bit
 integers and a borrowed result pointer. Return zero after writing the result.
 The host discards output on failure. No exception may cross the boundary.
 All descriptors must stay valid until unload. No retained pointers, background
@@ -108,3 +111,22 @@ The adapter borrows the result slot for one synchronous call. It never stores
 the pointer. Fallible calls, pointer ownership, retained callbacks and C++
 exceptions require handwritten adapters or a future ABI. Never use this tool
 to build headers from tenant projects.
+
+## Borrowed bytes preview (C host only)
+
+Minor 0 scalar descriptors retain their original layout. Minor 1 modules
+return the base field of an atto_bytes_module_v1 with struct_size set to
+the full extension size. The combined export count is limited to 256 and
+names must be unique across both tables. Older runtimes reject minor 1.
+
+See examples/bytes.c. Call atto_call_bytes with a linked query or a sealed
+descriptor, a symbol, a pointer to an atto_bytes_v1 and a result slot. The
+host owns the view and backing allocation and keeps both valid and unchanged
+for the synchronous call. The library must never write, retain, free or
+forward the view. A null data pointer is allowed only for zero length.
+Length is in bytes, with a 16 MiB maximum. Embedded zeroes are ordinary data.
+The result is a signed 64-bit integer and is written only on success.
+
+This is a trusted foreign-code contract. There is no runtime enforcement
+of pointer retention inside C. Do not send raw pointers to the package helper,
+another actor or a tenant. The CLI and Node source profile remain scalar.

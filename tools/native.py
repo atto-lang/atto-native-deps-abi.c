@@ -1,16 +1,12 @@
 """Local trusted-host demonstration. The lock must come from the operator."""
 import argparse
-import fcntl
-import hashlib
-import os
 from pathlib import Path
 import platform
 import re
 import subprocess
-import tempfile
 import tomllib
 
-HOST = Path(__file__).resolve().parents[1] / "build" / "host"
+HOST = Path(__file__).resolve().parents[1] / "build" / "pinned"
 
 
 def approved(args):
@@ -18,7 +14,11 @@ def approved(args):
         raise ValueError("native access denied")
     if not re.fullmatch("[a-z_][a-z_0-9]{0,62}", args.package):
         raise ValueError("invalid name")
-    lock = tomllib.loads(args.lock.read_text(encoding="utf8"))
+    with args.lock.open("rb") as stream:
+        data = stream.read(65537)
+    if len(data) > 65536:
+        raise ValueError("invalid lock")
+    lock = tomllib.loads(data.decode("utf8"))
     if (set(lock) != {"package", "target", "sha256", "abi"} or
             lock["package"] != args.package or lock["abi"] != "1.0" or
             lock["target"] != "linux-" + platform.machine() or
@@ -26,17 +26,6 @@ def approved(args):
             not isinstance(lock["sha256"], str)):
         raise ValueError("invalid lock")
     return lock["sha256"]
-
-
-def transfer(source, dest, digest):
-    h = hashlib.sha256()
-    with source.open("rb") as stream:
-        while chunk := stream.read(65536):
-            h.update(chunk)
-            dest.write(chunk)
-    if h.hexdigest() != digest:
-        raise ValueError("digest mismatch")
-    dest.flush()
 
 
 def main():
@@ -53,24 +42,16 @@ def main():
     call.add_argument("values", type=int, nargs=2)
     args = parser.parse_args()
     digest = approved(args)
-    target = args.store / digest
     if args.action == "install":
         args.store.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=args.store) as directory:
-            tmp = Path(directory) / "artifact"
-            with tmp.open("xb") as out:
-                transfer(args.artifact, out, digest)
-            tmp.replace(target)
-        return 0
-    if not re.fullmatch("[a-z_][a-z_0-9]{0,62}", args.export):
-        raise ValueError("invalid export")
-    fd = os.memfd_create("atto", os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC)
-    with os.fdopen(fd, "wb") as out:
-        transfer(target, out, digest)
-        # Linux UAPI F_ADD_SEALS and SEAL|SHRINK|GROW|WRITE on x86_64/aarch64
-        fcntl.fcntl(fd, getattr(fcntl, "F_ADD_SEALS", 1033), 0x0f)
-        return subprocess.run([HOST, str(fd), args.package, args.export,
-                               *map(str, args.values)], pass_fds=(fd,), env={}).returncode
+        action = ["install", args.artifact]
+    else:
+        if not re.fullmatch("[a-z_][a-z_0-9]{0,62}", args.export):
+            raise ValueError("invalid export")
+        action = ["call", args.export, *map(str, args.values)]
+    result = subprocess.run([HOST, args.profile, args.allow_native, args.package,
+                             digest, args.store, *action], env={})
+    return 1 if result.returncode == 64 else result.returncode
 
 
 if __name__ == "__main__":

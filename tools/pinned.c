@@ -11,6 +11,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#define MAX_IMAGE_BYTES (256u * 1024u * 1024u)
+
 // Invoke only from a trusted host after graph admission. Store must be private.
 static void fail(const char *message) {
     fprintf(stderr, "%s\n", message);
@@ -29,7 +31,10 @@ static int64_t number(const char *s) {
 static void copy_file(int from, int to) {
     unsigned char buf[65536];
     ssize_t n;
+    size_t remaining = MAX_IMAGE_BYTES;
     while ((n = read(from, buf, sizeof buf)) > 0) {
+        if ((size_t)n > remaining) fail("image too large");
+        remaining -= (size_t)n;
         for (ssize_t i = 0; i < n;) {
             ssize_t written = write(to, buf + i, (size_t)(n - i));
             if (written <= 0) fail("write failed");
@@ -43,6 +48,7 @@ static int verified(int input, const char *digest) {
     struct stat st;
     if (input < 0 || fstat(input, &st) || !S_ISREG(st.st_mode))
         fail("expected regular file");
+    if (st.st_size <= 0 || st.st_size > MAX_IMAGE_BYTES) fail("invalid image size");
     int fd = memfd_create("atto-dep", MFD_ALLOW_SEALING | MFD_CLOEXEC);
     if (fd < 0) fail("memfd unavailable");
     copy_file(input, fd);
@@ -90,6 +96,7 @@ int main(int argc, char **argv) {
             if (errno != EEXIST) fail("publish failed");
             close(verified(openat(dir, hash, flags), hash));
         }
+        if (fsync(dir)) fail("directory sync failed");
         close(temp);
         close(fd);
         close(dir);
@@ -102,6 +109,7 @@ int main(int argc, char **argv) {
     atto_grant_v1 grant = {ATTO_REGULAR, 1, name, fd, NULL};
     int rc = atto_call_dynamic(&grant, argv[7], a, b, &result);
     close(fd);
-    if (!rc) printf("%" PRId64 "\n", result);
+    if (rc) fprintf(stderr, "native status %d\n", rc);
+    else printf("%" PRId64 "\n", result);
     return rc;
 }

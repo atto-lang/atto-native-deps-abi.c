@@ -30,3 +30,18 @@ for item in 'math maximum 42' 'checked divide 7' 'bits xor_pair 44'; do
     ln -s "$PWD/build/$1.so" "$store/$hash"
     deny build/pinned regular "$1" "$1" "$hash" "$store" call "$2" 42 6
 done
+
+# A dependency exports a valid math descriptor. The primary image has none.
+echo 'int wrapper(void) { return 0; }' > "$store/wrapper.c"
+cc -shared -fPIC "$store/wrapper.c" -Wl,--no-as-needed "$PWD/build/math.so" -o "$store/wrapper.so"
+hash=$(sha256sum "$store/wrapper.so" | cut -d' ' -f1)
+build/pinned regular math math "$hash" "$store" install "$store/wrapper.so"
+expected=4
+deny build/pinned regular math math "$hash" "$store" call maximum 1 42
+expected=64
+truncate -s 268435457 "$store/large"
+deny build/pinned regular math math "$hash" "$store" install "$store/large"
+mkfifo "$store/pipe"
+deny timeout 2 build/pinned regular math math "$hash" "$store" install "$store/pipe"
+chmod 755 "$store"
+deny build/pinned regular math math "$hash" "$store" install "$store/wrapper.so"

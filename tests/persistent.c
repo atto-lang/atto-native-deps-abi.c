@@ -82,7 +82,7 @@ static void session_cases(atto_grant_v1 grant) {
     sqlite3 *db = resolve(first);
     assert(db && SESSION(1,1) == ATTO_CALL_ERROR);
     assert(SESSION(4,2) == ATTO_CALL_ERROR);
-    assert(SESSION(5,1) == ATTO_CALL_ERROR);
+    assert(SESSION(255,1) == ATTO_CALL_ERROR);
     assert(SESSION(3,8) == ATTO_CALL_ERROR);
     assert(SESSION(3,9) == ATTO_CALL_ERROR);
     assert(!atomic_flag_test_and_set(&busy));
@@ -118,6 +118,84 @@ static void session_cases(atto_grant_v1 grant) {
     assert(SESSION(3,9) == ATTO_OK && result == 0);
     assert(SESSION(4,1) == ATTO_OK && result == 1);
 #undef SESSION
+}
+
+static void write_id(uint8_t *dest, uint64_t value) {
+    for (unsigned i = 0; i < 8; ++i) dest[i] = (uint8_t)(value >> (8*i));
+}
+
+static void prepared_cases(atto_grant_v1 grant) {
+    uint8_t frame[21] = {0};
+    int64_t result = -1;
+#define QUERY(op, length) (frame[0] = (op), atto_call_bytes(&grant, "session_blocking", \
+                           &(atto_bytes_v1){frame, (length)}, &result))
+    assert(QUERY(8,1) == ATTO_OK && result == 1 && !slot.db && !prepared.stmt);
+    assert(QUERY(8,2) == ATTO_CALL_ERROR);
+    assert(QUERY(5,1) == ATTO_CALL_ERROR && !prepared.stmt);
+    assert(QUERY(1,1) == ATTO_OK);
+    sqlite3 *db = resolve(session_handle);
+    assert(sqlite3_exec(db, "DROP TABLE events", NULL, NULL, NULL) == SQLITE_OK);
+    assert(QUERY(5,2) == ATTO_CALL_ERROR);
+    assert(QUERY(5,1) == ATTO_OK && result > 0);
+    uint64_t generation = (uint64_t)result;
+    sqlite3_stmt *stmt = prepared.stmt;
+    assert(stmt && prepared.parent == session_handle);
+    assert(QUERY(5,1) == ATTO_CALL_ERROR && QUERY(4,1) == ATTO_CALL_ERROR);
+    assert(QUERY(6,16) == ATTO_CALL_ERROR && QUERY(7,8) == ATTO_CALL_ERROR);
+    assert(QUERY(7,10) == ATTO_CALL_ERROR && result == (int64_t)generation);
+    frame[1] = 255;
+    frame[3] = 128;
+    assert(QUERY(2,5) == ATTO_OK && result > 0);
+    uint64_t row = (uint64_t)result;
+    write_id(frame+1,generation);
+    write_id(frame+9,row);
+    frame[17] = 255;
+    frame[19] = 128;
+    assert(QUERY(6,21) == ATTO_OK && result == 4);
+    assert(prepared.stmt == stmt && !sqlite3_stmt_busy(stmt));
+    /* Without a fresh bind, the statement must see no row. */
+    assert(sqlite3_step(stmt) == SQLITE_DONE && sqlite3_reset(stmt) == SQLITE_OK);
+    frame[20] ^= 1;
+    assert(QUERY(6,21) == ATTO_CALL_ERROR && result == 4 && !sqlite3_stmt_busy(stmt));
+    assert(sqlite3_step(stmt) == SQLITE_DONE && sqlite3_reset(stmt) == SQLITE_OK);
+    frame[20] ^= 1;
+    write_id(frame+9,0);
+    assert(QUERY(6,21) == ATTO_CALL_ERROR);
+    write_id(frame+9,UINT64_MAX);
+    assert(QUERY(6,21) == ATTO_CALL_ERROR);
+    write_id(frame+9,row+1);
+    assert(QUERY(6,21) == ATTO_CALL_ERROR && !sqlite3_stmt_busy(stmt));
+    write_id(frame+9,row);
+    assert(QUERY(6,21) == ATTO_OK && result == 4);
+    /* An actual sqlite3_step failure must reset cleanly. Automatic
+       reprepare on the same handle succeeds after schema recovery. */
+    assert(sqlite3_exec(db, "ALTER TABLE events RENAME TO hidden_events",
+                        NULL,NULL,NULL) == SQLITE_OK);
+    assert(QUERY(6,21) == ATTO_CALL_ERROR && !sqlite3_stmt_busy(stmt));
+    assert(sqlite3_exec(db, "ALTER TABLE hidden_events RENAME TO events",
+                        NULL,NULL,NULL) == SQLITE_OK);
+    assert(QUERY(6,21) == ATTO_OK && result == 4 && prepared.stmt == stmt);
+    assert(QUERY(2,1) == ATTO_OK && result > 0);
+    write_id(frame+9,(uint64_t)result);
+    assert(QUERY(6,17) == ATTO_OK && result == 0);
+    assert(QUERY(7,9) == ATTO_OK && result == 1 && !prepared.stmt);
+    assert(QUERY(7,9) == ATTO_CALL_ERROR && QUERY(6,17) == ATTO_CALL_ERROR);
+    assert(QUERY(5,1) == ATTO_OK && result > (int64_t)generation);
+    uint64_t next = (uint64_t)result;
+    assert(QUERY(7,9) == ATTO_CALL_ERROR && QUERY(6,17) == ATTO_CALL_ERROR);
+    write_id(frame+1,next);
+    assert(QUERY(6,17) == ATTO_OK);
+    assert(QUERY(7,9) == ATTO_OK && QUERY(4,1) == ATTO_OK);
+    assert(QUERY(1,1) == ATTO_OK && QUERY(5,1) == ATTO_OK && result > (int64_t)next);
+    assert(QUERY(7,9) == ATTO_CALL_ERROR && QUERY(6,17) == ATTO_CALL_ERROR);
+    close_session();
+    assert(!prepared.stmt && !session_handle && !slot.db);
+    prepared.generation = INT64_MAX - 1;
+    assert(QUERY(1,1) == ATTO_OK && QUERY(5,1) == ATTO_OK && result == INT64_MAX);
+    write_id(frame+1,INT64_MAX);
+    assert(QUERY(6,17) == ATTO_OK && QUERY(7,9) == ATTO_OK);
+    assert(QUERY(5,1) == ATTO_CALL_ERROR && QUERY(4,1) == ATTO_OK);
+#undef QUERY
 }
 
 int main(void) {
@@ -169,6 +247,7 @@ int main(void) {
     byte_cases(grant);
     session_cases(grant);
     assert(VERIFY(1,4096) == ATTO_OK);
+    prepared_cases(grant);
     assert(!slot.db && sqlite3_shutdown() == SQLITE_OK && sqlite3_memory_used() == 0);
     assert(link(DB_FILE,"other") == 0 && APPEND(42,1) == ATTO_CALL_ERROR);
     assert(unlink("other") == 0);

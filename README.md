@@ -112,7 +112,7 @@ the pointer. Fallible calls, pointer ownership, retained callbacks and C++
 exceptions require handwritten adapters or a future ABI. Never use this tool
 to build headers from tenant projects.
 
-## Borrowed bytes preview (C host only)
+## Borrowed bytes preview
 
 Minor 0 scalar descriptors retain their original layout. Minor 1 modules
 return the base field of an atto_bytes_module_v1 with struct_size set to
@@ -129,7 +129,7 @@ The result is a signed 64-bit integer and is written only on success.
 
 This is a trusted foreign-code contract. There is no runtime enforcement
 of pointer retention inside C. Do not send raw pointers to the package helper,
-another actor or a tenant. The CLI and Node source profile remain scalar.
+another actor or a tenant. See Binary input below for the host protocol.
 
 ## SQLite and zstd integration example
 
@@ -167,3 +167,23 @@ Tests cover stale and double release, generation exhaustion, an occupied slot,
 bad ownership boundaries, corrupted blobs, transaction rollback and reopen.
 Use only trusted database files. It does not isolate
 untrusted native code or authenticate SQL schemas or the underlying libraries.
+
+### Binary input
+
+For a regular host with an admitted package, the pinned helper accepts
+`call-bytes SYMBOL LENGTH`. Supply the bytes on stdin and close the stream.
+Use canonical decimal lengths from 0 through 16777216. Short input, extra
+bytes or a read error prevent loading the image. The host should impose a
+deadline because a producer can stall before EOF. The adapter receives one
+borrowed view valid only during the call.
+
+`archive_store.append_bytes_blocking` takes 0 through 1048576 bytes and
+returns a positive row ID. To check the row after reopening, pass
+`verify_bytes_blocking` the ID as eight little-endian bytes followed by the
+original payload. Success returns its length, including zero. The adapter
+compares decompressed bytes exactly. Treat the input as opaque binary data.
+
+```atto
+import store from "native:archive_store";
+pub fnc main(Bytes payload): int { return store.append_bytes_blocking(payload); }
+```

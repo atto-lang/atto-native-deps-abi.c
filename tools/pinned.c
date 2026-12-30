@@ -72,13 +72,22 @@ static int verified(int input, const char *digest) {
 }
 
 int main(int argc, char **argv) {
-    if ((argc != 8 && argc != 10) || strcmp(argv[1], "regular") ||
+    if ((argc != 8 && argc != 9 && argc != 10) || strcmp(argv[1], "regular") ||
         strcmp(argv[2], argv[3])) return ATTO_DENIED;
     const char *name = argv[3], *hash = argv[4];
     if (!*name || strlen(name) > 63 || (*name >= '0' && *name <= '9') ||
         name[strspn(name, "abcdefghijklmnopqrstuvwxyz_0123456789")] ||
         strlen(hash) != 64 || strspn(hash, "0123456789abcdef") != 64)
         fail("invalid grant");
+    int bytes = argc == 9 && !strcmp(argv[6], "call-bytes");
+    size_t length = 0;
+    if (bytes) {
+        const char *n = argv[8];
+        if (!*n || (*n == '0' && n[1]) || n[strspn(n, "0123456789")] ||
+            number(n) > ATTO_DEP_BYTES_LIMIT || fcntl(STDIN_FILENO, F_GETFD) < 0)
+            fail("invalid byte input");
+        length = (size_t)number(n);
+    }
     int dir = open(argv[5], O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     struct stat st;
     if (dir < 0 || fstat(dir, &st) || st.st_uid != geteuid() || (st.st_mode & 077))
@@ -102,12 +111,26 @@ int main(int argc, char **argv) {
         close(dir);
         return 0;
     }
-    if (argc != 10 || strcmp(argv[6], "call")) fail("invalid command");
-    int64_t a = number(argv[8]), b = number(argv[9]), result;
+    if (!bytes && (argc != 10 || strcmp(argv[6], "call"))) fail("invalid command");
+    int64_t result;
     int fd = verified(openat(dir, hash, flags), hash);
     close(dir);
     atto_grant_v1 grant = {ATTO_REGULAR, 1, name, fd, NULL};
-    int rc = atto_call_dynamic(&grant, argv[7], a, b, &result);
+    int rc;
+    if (bytes) {
+        // Finish framing before dlopen can execute any module constructor.
+        uint8_t *data = malloc(length ? length : 1);
+        if (!data) fail("byte allocation failed");
+        if (fread(data, 1, length, stdin) != length || fgetc(stdin) != EOF || ferror(stdin)) {
+            free(data);
+            fail("byte length mismatch");
+        }
+        atto_bytes_v1 view = {data, length};
+        rc = atto_call_bytes(&grant, argv[7], &view, &result);
+        free(data);
+    } else {
+        rc = atto_call_dynamic(&grant, argv[7], number(argv[8]), number(argv[9]), &result);
+    }
     close(fd);
     if (rc) fprintf(stderr, "native status %d\n", rc);
     else printf("%" PRId64 "\n", result);

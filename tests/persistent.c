@@ -2,6 +2,69 @@
 #include <assert.h>
 #include <fcntl.h>
 
+static void byte_cases(atto_grant_v1 grant) {
+    int64_t result = -77;
+    atto_bytes_v1 input = {NULL,0};
+    uint8_t frame[13] = {0};
+    atto_bytes_v1 request = {frame,8};
+#define PUT() atto_call_bytes(&grant,"append_bytes_blocking",&input,&result)
+#define GET() atto_call_bytes(&grant,"verify_bytes_blocking",&request,&result)
+    grant.profile = ATTO_TENANT;
+    assert(PUT() == ATTO_DENIED && GET() == ATTO_DENIED && result == -77);
+    grant.profile = ATTO_REGULAR;
+    assert(!atomic_flag_test_and_set(&busy));
+    assert(PUT() == ATTO_CALL_ERROR);
+    connection_handle active = acquire(0);
+    assert(active);
+    /* Force a multi-byte ID so that byte order and shifts are observable. */
+    assert(sqlite3_exec(resolve(active), "UPDATE sqlite_sequence SET seq=4294967296 WHERE name='events'",
+                        NULL,NULL,NULL) == SQLITE_OK);
+    assert(release(active));
+    atomic_flag_clear(&busy);
+    assert(PUT() == ATTO_OK && result == INT64_C(4294967297) && !slot.db);
+    frame[0] = frame[4] = 1;
+    assert(GET() == ATTO_OK && result == 0 && !slot.db);
+    request.length = 7;
+    assert(GET() == ATTO_CALL_ERROR && result == 0);
+    request.length = 8;
+    frame[0] = frame[4] = 0;
+    assert(GET() == ATTO_CALL_ERROR);
+    frame[7] = 128;
+    assert(GET() == ATTO_CALL_ERROR);
+    frame[7] = 0;
+    frame[0] = 2;
+    frame[4] = 1;
+    frame[9] = 255;
+    frame[10] = 128;
+    frame[11] = 7;
+    request.length = sizeof frame;
+    input = (atto_bytes_v1){frame+8, sizeof frame-8};
+    assert(PUT() == ATTO_OK && result == INT64_C(4294967298) && !slot.db);
+    assert(GET() == ATTO_OK && result == 5 && !slot.db);
+    frame[12] ^= 1;
+    assert(GET() == ATTO_CALL_ERROR && result == 5 && !slot.db);
+    frame[12] ^= 1;
+    --request.length;
+    assert(GET() == ATTO_CALL_ERROR && result == 5);
+    uint8_t *large = calloc(1, MAX_LENGTH+9);
+    assert(large);
+    large[0] = 3;
+    large[4] = 1;
+    large[MAX_LENGTH+7] = 255;
+    request = (atto_bytes_v1){large, MAX_LENGTH+9};
+    input = (atto_bytes_v1){large+8, MAX_LENGTH+1};
+    assert(PUT() == ATTO_CALL_ERROR && GET() == ATTO_CALL_ERROR && result == 5);
+    --request.length;
+    --input.length;
+    assert(PUT() == ATTO_OK && result == INT64_C(4294967299));
+    assert(GET() == ATTO_OK && result == MAX_LENGTH);
+    large[MAX_LENGTH+7] = 0;
+    assert(GET() == ATTO_CALL_ERROR && result == MAX_LENGTH);
+    free(large);
+#undef GET
+#undef PUT
+}
+
 int main(void) {
     int origin = open(".", O_RDONLY | O_DIRECTORY);
     char path[] = "/tmp/atto-archive-XXXXXX";
@@ -47,6 +110,8 @@ int main(void) {
     assert(release(active));
     atomic_flag_clear(&busy);
     assert(VERIFY(2,8193) == ATTO_CALL_ERROR);
+    assert(VERIFY(1,4096) == ATTO_OK);
+    byte_cases(grant);
     assert(VERIFY(1,4096) == ATTO_OK);
     assert(!slot.db && sqlite3_shutdown() == SQLITE_OK && sqlite3_memory_used() == 0);
     assert(link(DB_FILE,"other") == 0 && APPEND(42,1) == ATTO_CALL_ERROR);

@@ -45,3 +45,26 @@ mkfifo "$store/pipe"
 deny timeout 2 build/pinned regular math math "$hash" "$store" install "$store/pipe"
 chmod 755 "$store"
 deny build/pinned regular math math "$hash" "$store" install "$store/wrapper.so"
+
+chmod 700 "$store"
+hash=$(sha256sum build/bytes.so | cut -d' ' -f1)
+build/pinned regular bytes bytes "$hash" "$store" install build/bytes.so
+byte_call() {
+    build/pinned "$1" bytes bytes "$hash" "$store" call-bytes sum "$2"
+}
+test "$(printf '\000\377\200\012' | byte_call regular 4)" = 393
+test "$(byte_call regular 0 </dev/null)" = 0
+test "$(head -c 16777216 /dev/zero | byte_call regular 16777216)" = 0
+expected=64
+for n in -1 +1 00 01 ' 1' 16777217 18446744073709551616; do
+    deny byte_call regular "$n" </dev/null
+done
+# Probe exits 99 on load. Invalid frames and tenant calls must never reach it.
+hash=$(sha256sum build/probe.so | cut -d' ' -f1)
+build/pinned regular bytes bytes "$hash" "$store" install build/probe.so
+printf abc | deny byte_call regular 2
+printf abc | deny byte_call regular 4
+expected=1
+printf abc | deny byte_call tenant 3
+expected=99
+printf abc | deny byte_call regular 3

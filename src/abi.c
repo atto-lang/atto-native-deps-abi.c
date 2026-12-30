@@ -1,6 +1,10 @@
 #define _GNU_SOURCE
-#include "atto/native/abi.h"
+#include "loader.h"
 #ifdef ATTO_TENANT_ONLY
+int32_t atto_with_module(const atto_grant_v1 *g, const char *key, atto_loaded_fn fn, void *ctx) {
+    (void)g; (void)key; (void)fn; (void)ctx;
+    return ATTO_DENIED;
+}
 #define DENY(fn) int32_t fn(const atto_grant_v1 *g, const char *key, int64_t a, \
                             int64_t b, int64_t *out) { \
     (void)g; (void)key; (void)a; (void)b; (void)out; return ATTO_DENIED; }
@@ -86,10 +90,11 @@ int32_t atto_call_static(const atto_grant_v1 *g, const char *key,
     return dispatch(g->linked(), g->package, key, a, b, out, NULL);
 }
 
-static int32_t dynamic_call(const atto_grant_v1 *g, const char *key,
-                            int64_t a, int64_t b, int64_t *out, const atto_bytes_v1 *view) {
-    int rc = admit(g, key, out);
+int32_t atto_with_module(const atto_grant_v1 *g, const char *key, atto_loaded_fn fn, void *ctx) {
+    int64_t unused;
+    int rc = admit(g, key, &unused);
     if (rc) return rc;
+    if (!fn) return ATTO_INVALID;
 #if defined(__linux__) && !defined(ATTO_STATIC_ONLY)
     if (g->linked || g->fd < 0) return ATTO_DENIED;
     const int required = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL;
@@ -112,13 +117,32 @@ static int32_t dynamic_call(const atto_grant_v1 *g, const char *key,
     atto_query_v1 query = NULL;
     _Static_assert(sizeof query == sizeof sym, "unsupported function pointers");
     memcpy(&query, &sym, sizeof query);
-    rc = query ? dispatch(query(), g->package, key, a, b, out, view) : ATTO_BAD_ABI;
-    dlclose(handle);
+    atto_grant_v1 bound = {ATTO_REGULAR, 1, g->package, -1, query};
+    rc = query ? fn(&bound, key, ctx) : ATTO_BAD_ABI;
+    if (dlclose(handle) && !rc) return ATTO_LOAD_ERROR;
     return rc;
 #else
-    (void)a; (void)b; (void)view;
+    (void)ctx;
     return ATTO_DENIED;
 #endif
+}
+
+struct invocation {
+    int64_t a, b, *out;
+    const atto_bytes_v1 *view;
+};
+
+static int32_t invoke_once(const atto_grant_v1 *bound, const char *key, void *ctx) {
+    struct invocation *call = ctx;
+    return dispatch(bound->linked(), bound->package, key, call->a, call->b, call->out, call->view);
+}
+
+static int32_t dynamic_call(const atto_grant_v1 *g, const char *key,
+                            int64_t a, int64_t b, int64_t *out, const atto_bytes_v1 *view) {
+    int rc = admit(g, key, out);
+    if (rc) return rc;
+    struct invocation call = {a, b, out, view};
+    return atto_with_module(g, key, invoke_once, &call);
 }
 
 int32_t atto_call_dynamic(const atto_grant_v1 *g, const char *key,

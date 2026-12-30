@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-#include "atto/native/abi.h"
+#include "../src/loader.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -71,6 +71,38 @@ static int verified(int input, const char *digest) {
     return fd;
 }
 
+// EOF is legal only between requests. Validate the first frame before
+// loading the image, including before any dependency constructor runs.
+struct frame { uint8_t *data; uint32_t length; };
+
+static int next_frame(struct frame *frame) {
+    uint8_t h[4];
+    size_t n = fread(h, 1, sizeof h, stdin);
+    if (!n && feof(stdin) && !ferror(stdin)) return 0;
+    if (n != sizeof h) return -1;
+    uint32_t len = h[0] | (uint32_t)h[1] << 8 | (uint32_t)h[2] << 16 | (uint32_t)h[3] << 24;
+    if (len > ATTO_DEP_BYTES_LIMIT) return -1;
+    frame->data = malloc(len ? len : 1);
+    if (!frame->data || fread(frame->data, 1, len, stdin) != len) return -1;
+    frame->length = len;
+    return 1;
+}
+
+static int32_t serve(const atto_grant_v1 *bound, const char *key, void *ctx) {
+    struct frame *frame = ctx;
+    for (;;) {
+        atto_bytes_v1 view = {frame->data, frame->length};
+        int64_t result = 0;
+        int rc = atto_call_bytes(bound, key, &view, &result);
+        free(frame->data);
+        frame->data = NULL;
+        if (rc && rc != ATTO_CALL_ERROR) return rc;
+        if (printf("%d %" PRId64 "\n", rc, result) < 0 || fflush(stdout)) return 64;
+        int next = next_frame(frame);
+        if (next <= 0) return next ? 64 : ATTO_OK;
+    }
+}
+
 int main(int argc, char **argv) {
     if ((argc != 8 && argc != 9 && argc != 10) || strcmp(argv[1], "regular") ||
         strcmp(argv[2], argv[3])) return ATTO_DENIED;
@@ -79,6 +111,9 @@ int main(int argc, char **argv) {
         name[strspn(name, "abcdefghijklmnopqrstuvwxyz_0123456789")] ||
         strlen(hash) != 64 || strspn(hash, "0123456789abcdef") != 64)
         fail("invalid grant");
+    int worker = argc == 8 && !strcmp(argv[6], "serve-bytes");
+    if (worker && (fcntl(STDIN_FILENO, F_GETFD) < 0 || fcntl(STDOUT_FILENO, F_GETFD) < 0))
+        fail("missing worker stream");
     int bytes = argc == 9 && !strcmp(argv[6], "call-bytes");
     size_t length = 0;
     if (bytes) {
@@ -111,12 +146,21 @@ int main(int argc, char **argv) {
         close(dir);
         return 0;
     }
-    if (!bytes && (argc != 10 || strcmp(argv[6], "call"))) fail("invalid command");
+    if (!worker && !bytes && (argc != 10 || strcmp(argv[6], "call"))) fail("invalid command");
     int64_t result;
     int fd = verified(openat(dir, hash, flags), hash);
     close(dir);
     atto_grant_v1 grant = {ATTO_REGULAR, 1, name, fd, NULL};
     int rc;
+    if (worker) {
+        struct frame frame = {0};
+        int first = next_frame(&frame);
+        rc = first == 1 ? atto_with_module(&grant, argv[7], serve, &frame)
+                        : (first ? 64 : ATTO_OK);
+        free(frame.data);
+        close(fd);
+        return rc;
+    }
     if (bytes) {
         // Finish framing before dlopen can execute any module constructor.
         uint8_t *data = malloc(length ? length : 1);

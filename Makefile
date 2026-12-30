@@ -25,6 +25,7 @@ test: all
 	./build/deny
 	rc=0; ./build/deny positive || rc=$$?; test $$rc = 99
 	sh tests/pinned.sh
+	python3 tests/worker.py
 	sh tests/bind.sh
 	python3 tests/packages.py
 sanitize:

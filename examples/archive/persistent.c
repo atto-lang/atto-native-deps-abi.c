@@ -16,6 +16,9 @@
 typedef uint64_t connection_handle;
 static struct { sqlite3 *db; uint64_t generation; } slot;
 static atomic_flag busy = ATOMIC_FLAG_INIT;
+/* Only the session export owns this handle. The host must close it before
+   unloading the module. A successful close invalidates the generation. */
+static connection_handle session_handle;
 
 static int private_store(int create) {
     struct stat st;
@@ -162,7 +165,7 @@ static const atto_export_v1 exports[] = {
 };
 /* Byte inputs are borrowed for this invocation only. The row ID prefix
    is always little endian, independent of pointer alignment or target. */
-static int32_t run_bytes(int write, const atto_bytes_v1 *view, int64_t *out) {
+static int32_t run_bytes(int write, int persistent, const atto_bytes_v1 *view, int64_t *out) {
     const size_t prefix = write ? 0 : 8;
     if (!out || !view || view->length < prefix || view->length > MAX_LENGTH + prefix ||
         (view->length && !view->data)) return 1;
@@ -174,16 +177,17 @@ static int32_t run_bytes(int write, const atto_bytes_v1 *view, int64_t *out) {
     size_t n = (size_t)view->length - prefix;
     const uint8_t *bytes = n ? view->data + prefix : (const uint8_t *)"";
     if (atomic_flag_test_and_set(&busy)) return 1;
-    connection_handle handle = acquire(write);
+    connection_handle handle = persistent ? session_handle : acquire(write);
     int64_t result = -1;
-    if (handle) {
+    sqlite3 *db = resolve(handle);
+    if (db && (!persistent || (private_store(0) && sqlite3_get_autocommit(db)))) {
         if (write) {
             int64_t row = append_payload(handle, bytes, n, 3);
             if (row > 0) result = row;
         } else if (verify_payload(handle, (int64_t)id, bytes, n)) {
             result = (int64_t)n;
         }
-        if (!release(handle)) result = -1;
+        if (!persistent && !release(handle)) result = -1;
     }
     atomic_flag_clear(&busy);
     if (result < 0) return 1;
@@ -192,17 +196,50 @@ static int32_t run_bytes(int write, const atto_bytes_v1 *view, int64_t *out) {
 }
 
 static int32_t append_bytes_blocking(const atto_bytes_v1 *view, int64_t *out) {
-    return run_bytes(1, view, out);
+    return run_bytes(1, 0, view, out);
 }
 static int32_t verify_bytes_blocking(const atto_bytes_v1 *view, int64_t *out) {
-    return run_bytes(0, view, out);
+    return run_bytes(0, 0, view, out);
 }
+/* One frame per synchronous call. Only the connection survives a call,
+   never input pointers, statements or decompressed payloads. */
+static int32_t session_blocking(const atto_bytes_v1 *view, int64_t *out) {
+    if (!view || !view->length || !view->data || !out) return 1;
+    uint8_t op = view->data[0];
+    if (op == 2 || op == 3) {
+        atto_bytes_v1 body = {view->data + 1, view->length - 1};
+        return run_bytes(op == 2, 1, &body, out);
+    }
+    if (view->length != 1 || (op != 1 && op != 4)) return 1;
+    if (atomic_flag_test_and_set(&busy)) return 1;
+    int ok = 0;
+    if (op == 1 && !session_handle) {
+        session_handle = acquire(1);
+        ok = session_handle != 0;
+    } else if (op == 4 && release(session_handle)) {
+        session_handle = 0;
+        ok = 1;
+    }
+    atomic_flag_clear(&busy);
+    if (!ok) return 1;
+    *out = 1;
+    return 0;
+}
+
+/* Fallback for worker EOF or a framing error before explicit close. */
+#if defined(__linux__) && !defined(ATTO_STATIC_ONLY)
+__attribute__((destructor)) static void close_session(void) {
+    if (session_handle && release(session_handle)) session_handle = 0;
+}
+#endif
+
 static const atto_bytes_export_v1 byte_exports[] = {
     {"append_bytes_blocking", append_bytes_blocking},
-    {"verify_bytes_blocking", verify_bytes_blocking}
+    {"verify_bytes_blocking", verify_bytes_blocking},
+    {"session_blocking", session_blocking}
 };
 static const atto_bytes_module_v1 descriptor = {
     {1,ATTO_DEP_BYTES_MINOR,sizeof descriptor,2,"archive_store",exports},
-    2,byte_exports
+    3,byte_exports
 };
 const atto_module_v1 *atto_dep_query_v1(void) { return &descriptor.base; }

@@ -187,3 +187,26 @@ compares decompressed bytes exactly. Treat the input as opaque binary data.
 import store from "native:archive_store";
 pub fnc main(Bytes payload): int { return store.append_bytes_blocking(payload); }
 ```
+
+### Persistent byte worker on Linux
+
+After the same package and digest grant, use `serve-bytes SYMBOL` to keep one
+sealed image loaded for a sequence of calls to one export. Each frame starts
+with a four-byte unsigned little-endian length followed by that many bytes
+(up to 16 MiB). The helper validates the first frame before loading. EOF
+between frames ends the session. A partial or oversized frame terminates it.
+The helper flushes one ASCII line per response, either `0 INTEGER` on success
+or `6 0` on a recoverable module error. Other errors end the process. Reserve
+stdout for this protocol. Send one request at a time and enforce a host deadline.
+
+The archive_store fixture's `session_blocking` uses the first byte as an
+operation. Send 1 alone to acquire a private connection, 2 followed by bytes
+to append, 3 followed by the row ID and expected bytes to verify, and 4 alone
+to release. Open and release return 1. The connection generation stays inside
+the module. A disconnect unloads the image and the fixture closes any remaining
+session on normal unload. Forced process termination can skip cleanup. Check
+the database before retrying an interrupted operation.
+
+A worker runs trusted code with host permissions. The manifest, store and
+working directory must stay under trusted control. Stop the worker to revoke
+a grant or change an image. Tenant hosts must never expose this helper.

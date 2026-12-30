@@ -65,6 +65,61 @@ static void byte_cases(atto_grant_v1 grant) {
 #undef PUT
 }
 
+static void session_cases(atto_grant_v1 grant) {
+    uint8_t frame[13] = {0};
+    int64_t result = -1;
+#define SESSION(op, length) (frame[0] = (op), atto_call_bytes(&grant, "session_blocking", \
+                            &(atto_bytes_v1){frame, (length)}, &result))
+    grant.profile = ATTO_TENANT;
+    assert(SESSION(1,1) == ATTO_DENIED && !slot.db);
+    grant.profile = ATTO_REGULAR;
+    assert(SESSION(1,0) == ATTO_CALL_ERROR);
+    assert(SESSION(1,2) == ATTO_CALL_ERROR);
+    assert(SESSION(4,1) == ATTO_CALL_ERROR);
+    assert(SESSION(2,1) == ATTO_CALL_ERROR && result == -1);
+    assert(SESSION(1,1) == ATTO_OK && result == 1);
+    connection_handle first = session_handle;
+    sqlite3 *db = resolve(first);
+    assert(db && SESSION(1,1) == ATTO_CALL_ERROR);
+    assert(SESSION(4,2) == ATTO_CALL_ERROR);
+    assert(SESSION(5,1) == ATTO_CALL_ERROR);
+    assert(SESSION(3,8) == ATTO_CALL_ERROR);
+    assert(SESSION(3,9) == ATTO_CALL_ERROR);
+    assert(!atomic_flag_test_and_set(&busy));
+    assert(SESSION(2,1) == ATTO_CALL_ERROR);
+    assert(SESSION(4,1) == ATTO_CALL_ERROR);
+    atomic_flag_clear(&busy);
+    assert(append_blocking(8,1,&result) != 0);
+    assert(append_bytes_blocking(&(atto_bytes_v1){NULL,0},&result) != 0);
+    assert(session_handle == first && resolve(first) == db);
+    frame[1] = 255;
+    frame[2] = 0;
+    frame[3] = 128;
+    frame[4] = 9;
+    assert(SESSION(2,5) == ATTO_OK && result > 0);
+    uint64_t row = (uint64_t)result;
+    memset(frame, 0, sizeof frame);
+    for (unsigned i = 0; i < 8; ++i) frame[1+i] = (uint8_t)(row >> (8*i));
+    assert(SESSION(3,13) == ATTO_CALL_ERROR && result == (int64_t)row);
+    frame[9] = 255;
+    frame[11] = 128;
+    frame[12] = 9;
+    assert(SESSION(3,13) == ATTO_OK && result == 4);
+    assert(session_handle == first && resolve(first) == db);
+    assert(SESSION(4,1) == ATTO_OK && result == 1 && !slot.db && !session_handle);
+    assert(SESSION(4,1) == ATTO_CALL_ERROR);
+    assert(SESSION(3,13) == ATTO_CALL_ERROR);
+    assert(SESSION(1,1) == ATTO_OK && session_handle != first);
+    assert(!resolve(first) && !release(first));
+    assert(SESSION(3,13) == ATTO_OK && result == 4);
+    assert(SESSION(2,1) == ATTO_OK && result > 0);
+    row = (uint64_t)result;
+    for (unsigned i = 0; i < 8; ++i) frame[1+i] = (uint8_t)(row >> (8*i));
+    assert(SESSION(3,9) == ATTO_OK && result == 0);
+    assert(SESSION(4,1) == ATTO_OK && result == 1);
+#undef SESSION
+}
+
 int main(void) {
     int origin = open(".", O_RDONLY | O_DIRECTORY);
     char path[] = "/tmp/atto-archive-XXXXXX";
@@ -112,6 +167,7 @@ int main(void) {
     assert(VERIFY(2,8193) == ATTO_CALL_ERROR);
     assert(VERIFY(1,4096) == ATTO_OK);
     byte_cases(grant);
+    session_cases(grant);
     assert(VERIFY(1,4096) == ATTO_OK);
     assert(!slot.db && sqlite3_shutdown() == SQLITE_OK && sqlite3_memory_used() == 0);
     assert(link(DB_FILE,"other") == 0 && APPEND(42,1) == ATTO_CALL_ERROR);

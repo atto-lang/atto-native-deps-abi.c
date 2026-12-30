@@ -19,6 +19,16 @@ static atomic_flag busy = ATOMIC_FLAG_INIT;
 /* Only the session export owns this handle. The host must close it before
    unloading the module. A successful close invalidates the generation. */
 static connection_handle session_handle;
+#define CREATE_EVENTS "CREATE TABLE IF NOT EXISTS events(" \
+                      "id INTEGER PRIMARY KEY AUTOINCREMENT,data BLOB NOT NULL)"
+#define VERIFY_SQL "SELECT data FROM events WHERE id=?"
+
+/* One module load per worker. Never reset this counter on parent close. */
+static struct {
+    sqlite3_stmt *stmt;
+    connection_handle parent;
+    int64_t generation;
+} prepared;
 
 static int private_store(int create) {
     struct stat st;
@@ -60,15 +70,11 @@ static unsigned char pattern(size_t i) {
 
 /* NULL expected selects the scalar pattern. Byte verification always
    passes a non-null pointer, including for a zero-length payload. */
-static int verify_payload(connection_handle handle, int64_t id,
-                          const uint8_t *expected, size_t n) {
-    sqlite3 *db = resolve(handle);
-    if (!db || id < 1 || n > MAX_LENGTH) return 0;
-    sqlite3_stmt *stmt = NULL;
+static int verify_row(sqlite3_stmt *stmt, int64_t id, const uint8_t *expected, size_t n) {
+    if (id < 1 || n > MAX_LENGTH) return 0;
     unsigned char *decoded = NULL;
     int ok = 0;
-    if (sqlite3_prepare_v2(db, "SELECT data FROM events WHERE id=?", -1, &stmt, NULL)
-            != SQLITE_OK || sqlite3_bind_int64(stmt, 1, id) != SQLITE_OK ||
+    if (sqlite3_bind_int64(stmt, 1, id) != SQLITE_OK ||
         sqlite3_step(stmt) != SQLITE_ROW || sqlite3_column_type(stmt, 0) != SQLITE_BLOB)
         goto done;
     const void *blob = sqlite3_column_blob(stmt, 0);
@@ -85,6 +91,16 @@ static int verify_payload(connection_handle handle, int64_t id,
     ok = sqlite3_step(stmt) == SQLITE_DONE;
 done:
     free(decoded);
+    return ok;
+}
+
+static int verify_payload(connection_handle handle, int64_t id,
+                          const uint8_t *expected, size_t n) {
+    sqlite3 *db = resolve(handle);
+    if (!db || id < 1 || n > MAX_LENGTH) return 0;
+    sqlite3_stmt *stmt = NULL;
+    int ok = sqlite3_prepare_v2(db, VERIFY_SQL, -1, &stmt, NULL) == SQLITE_OK &&
+             verify_row(stmt, id, expected, n);
     return sqlite3_finalize(stmt) == SQLITE_OK && ok;
 }
 
@@ -104,8 +120,7 @@ static int64_t append_payload(connection_handle handle, const uint8_t *plain,
     if (!packed) goto done;
     size_t size = ZSTD_compress(packed, cap, plain, n, level);
     if (ZSTD_isError(size) || size > cap) goto done;
-    if (sqlite3_exec(db, "BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS events("
-                         "id INTEGER PRIMARY KEY AUTOINCREMENT,data BLOB NOT NULL)",
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE; " CREATE_EVENTS,
                      NULL, NULL, NULL) != SQLITE_OK) goto done;
     if (sqlite3_prepare_v2(db,"INSERT INTO events(data) VALUES(?)",-1,&stmt,NULL)
             != SQLITE_OK ||
@@ -163,6 +178,12 @@ static const atto_export_v1 exports[] = {
     {"append_blocking", ATTO_DEP_I64_I64_TO_I64, 0, append_blocking},
     {"verify_blocking", ATTO_DEP_I64_I64_TO_I64, 0, verify_blocking}
 };
+static uint64_t read_le64(const uint8_t *data) {
+    uint64_t value = 0;
+    for (unsigned i = 0; i < 8; ++i) value |= (uint64_t)data[i] << (8 * i);
+    return value;
+}
+
 /* Byte inputs are borrowed for this invocation only. The row ID prefix
    is always little endian, independent of pointer alignment or target. */
 static int32_t run_bytes(int write, int persistent, const atto_bytes_v1 *view, int64_t *out) {
@@ -171,7 +192,7 @@ static int32_t run_bytes(int write, int persistent, const atto_bytes_v1 *view, i
         (view->length && !view->data)) return 1;
     uint64_t id = 0;
     if (!write) {
-        for (unsigned i = 0; i < 8; ++i) id |= (uint64_t)view->data[i] << (8 * i);
+        id = read_le64(view->data);
         if (!id || id > INT64_MAX) return 1;
     }
     size_t n = (size_t)view->length - prefix;
@@ -201,37 +222,93 @@ static int32_t append_bytes_blocking(const atto_bytes_v1 *view, int64_t *out) {
 static int32_t verify_bytes_blocking(const atto_bytes_v1 *view, int64_t *out) {
     return run_bytes(0, 0, view, out);
 }
-/* One frame per synchronous call. Only the connection survives a call,
-   never input pointers, statements or decompressed payloads. */
+/* Finalization consumes a statement even when reporting a prior SQL error. */
+static int finalize_child(void) {
+    sqlite3_stmt *stmt = prepared.stmt;
+    prepared.stmt = NULL;
+    prepared.parent = 0;
+    return stmt && sqlite3_finalize(stmt) == SQLITE_OK;
+}
+
+static int64_t prepare_child(sqlite3 *db) {
+    if (prepared.stmt || prepared.generation == INT64_MAX ||
+        sqlite3_exec(db, CREATE_EVENTS, NULL, NULL, NULL) != SQLITE_OK) return -1;
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, VERIFY_SQL, -1, &stmt, NULL) != SQLITE_OK || !stmt) {
+        sqlite3_finalize(stmt);
+        return -1;
+    }
+    prepared.stmt = stmt;
+    prepared.parent = session_handle;
+    return ++prepared.generation;
+}
+
+static int64_t use_child(const atto_bytes_v1 *view) {
+    uint64_t id = read_le64(view->data + 9);
+    if (!id || id > INT64_MAX) return -1;
+    size_t n = (size_t)view->length - 17;
+    int ok = verify_row(prepared.stmt, (int64_t)id, view->data + 17, n);
+    /* Reset releases the borrow on the SQLite blob even after a mismatch.
+       Reset alone retains bindings, so clear explicitly on all paths. */
+    int reset = sqlite3_reset(prepared.stmt);
+    int clear = sqlite3_clear_bindings(prepared.stmt);
+    if (clear != SQLITE_OK) (void)finalize_child();
+    return ok && reset == SQLITE_OK && clear == SQLITE_OK ? (int64_t)n : -1;
+}
+
+/* Frame 5 prepares a verifier. Frame 6 carries LE generation, LE row ID,
+   and expected bytes. Frame 7 closes that generation. No frame is retained. */
 static int32_t session_blocking(const atto_bytes_v1 *view, int64_t *out) {
     if (!view || !view->length || !view->data || !out) return 1;
     uint8_t op = view->data[0];
+    /* Non-mutating feature query. Bit 0 means statements (frames 5-7). */
+    if (op == 8 && view->length == 1) {
+        *out = 1;
+        return 0;
+    }
     if (op == 2 || op == 3) {
         atto_bytes_v1 body = {view->data + 1, view->length - 1};
         return run_bytes(op == 2, 1, &body, out);
     }
-    if (view->length != 1 || (op != 1 && op != 4)) return 1;
+    if (op == 6) {
+        if (view->length < 17 || view->length > MAX_LENGTH + 17) return 1;
+    } else if (op == 7) {
+        if (view->length != 9) return 1;
+    } else if (view->length != 1 || (op != 1 && op != 4 && op != 5)) return 1;
     if (atomic_flag_test_and_set(&busy)) return 1;
-    int ok = 0;
+    int64_t result = -1;
+    sqlite3 *db = resolve(session_handle);
     if (op == 1 && !session_handle) {
         session_handle = acquire(1);
-        ok = session_handle != 0;
-    } else if (op == 4 && release(session_handle)) {
+        if (session_handle) result = 1;
+    } else if (op == 4 && !prepared.stmt && release(session_handle)) {
         session_handle = 0;
-        ok = 1;
+        result = 1;
+    } else if (op == 5 && db && private_store(0) && sqlite3_get_autocommit(db)) {
+        result = prepare_child(db);
+    } else if ((op == 6 || op == 7) && db && prepared.stmt &&
+               prepared.parent == session_handle &&
+               read_le64(view->data + 1) == (uint64_t)prepared.generation) {
+        if (op == 7) {
+            if (finalize_child()) result = 1;
+        } else if (private_store(0) && sqlite3_get_autocommit(db)) {
+            result = use_child(view);
+        }
     }
     atomic_flag_clear(&busy);
-    if (!ok) return 1;
-    *out = 1;
+    if (result < 0) return 1;
+    *out = result;
     return 0;
 }
 
 /* Fallback for worker EOF or a framing error before explicit close. */
 #if defined(__linux__) && !defined(ATTO_STATIC_ONLY)
-__attribute__((destructor)) static void close_session(void) {
+__attribute__((destructor))
+#endif
+static void close_session(void) {
+    if (prepared.stmt) (void)finalize_child();
     if (session_handle && release(session_handle)) session_handle = 0;
 }
-#endif
 
 static const atto_bytes_export_v1 byte_exports[] = {
     {"append_bytes_blocking", append_bytes_blocking},

@@ -210,3 +210,24 @@ the database before retrying an interrupted operation.
 A worker runs trusted code with host permissions. The manifest, store and
 working directory must stay under trusted control. Stop the worker to revoke
 a grant or change an image. Tenant hosts must never expose this helper.
+
+### Dependent SQLite statements
+
+The archive session supports one live prepared verifier per connection.
+Query features before opening the database if the program needs statements.
+An older adapter rejects the query. Do not run earlier writes in that case.
+
+| First byte | Remaining bytes | Successful result |
+| --- | --- | --- |
+| 8 | Empty | Feature mask with bit 0 set for prepared verification |
+| 5 | Empty | Positive statement generation |
+| 6 | Generation, row ID, expected payload | Exact payload length |
+| 7 | Generation | 1 after finalization |
+
+Both integers in a request occupy eight little-endian bytes each. The
+expected payload may be empty and is limited to 1 MiB. Preparation creates
+the events table if needed and prepares a fixed SELECT with a bound row ID.
+Each comparison resets the statement and clears its bindings. Close the
+statement before the connection. Stale generations and parent-first close
+requests fail. Generations are unique within one loaded worker image and
+retire at INT64_MAX. Never carry a generation into a replacement worker.

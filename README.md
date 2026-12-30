@@ -31,8 +31,11 @@ python3 tools/native.py --profile regular --allow-native math --lock build/math.
 ```
 
 Expected output is 42. Try the same call with `--profile tenant` to check denial.
-The local store uses atomic replacement and the call rechecks the digest while
-copying into a private memfd, seals it and passes it to a fresh helper process.
+Both CLI paths use build/pinned, a private store and sealed snapshots.
+Installation never replaces an existing digest. Calls recheck the image hash.
+The helper rejects empty images and enforces a 256 MiB limit even while copying.
+The Linux loader requires the primary image to define the query function itself.
+This check occurs after loading, so transitive code must still be trusted.
 
 ## ABI v1 preview
 
@@ -40,7 +43,7 @@ See [abi.h](include/atto/native/abi.h). Build an adapter with one C linkage
 entry point `atto_dep_query_v1` returning an immutable module descriptor.
 Static hosts can use distinct query function names in the grant. Each table
 has 1–256 uniquely named exports. Package and export identifiers match
-`[a-z_][a-z_0-9]{0,62}`. The only signature so far takes two signed 64-bit
+`[a-z_][a-z_0-9]{0,62}`. The scalar signature takes two signed 64-bit
 integers and a borrowed result pointer. Return zero after writing the result.
 The host discards output on failure. No exception may cross the boundary.
 All descriptors must stay valid until unload. No retained pointers, background
@@ -108,3 +111,79 @@ The adapter borrows the result slot for one synchronous call. It never stores
 the pointer. Fallible calls, pointer ownership, retained callbacks and C++
 exceptions require handwritten adapters or a future ABI. Never use this tool
 to build headers from tenant projects.
+
+## Borrowed bytes preview
+
+Minor 0 scalar descriptors retain their original layout. Minor 1 modules
+return the base field of an atto_bytes_module_v1 with struct_size set to
+the full extension size. The combined export count is limited to 256 and
+names must be unique across both tables. Older runtimes reject minor 1.
+
+See examples/bytes.c. Call atto_call_bytes with a linked query or a sealed
+descriptor, a symbol, a pointer to an atto_bytes_v1 and a result slot. The
+host owns the view and backing allocation and keeps both valid and unchanged
+for the synchronous call. The library must never write, retain, free or
+forward the view. A null data pointer is allowed only for zero length.
+Length is in bytes, with a 16 MiB maximum. Embedded zeroes are ordinary data.
+The result is a signed 64-bit integer and is written only on success.
+
+This is a trusted foreign-code contract. There is no runtime enforcement
+of pointer retention inside C. Do not send raw pointers to the package helper,
+another actor or a tenant. See Binary input below for the host protocol.
+
+## SQLite and zstd integration example
+
+Install the SQLite and zstd development packages and run `make archive`.
+The archive adapter compresses a deterministic binary payload, inserts it in
+an in-memory SQLite transaction, reads and decompresses the stored blob,
+compares every byte and commits. It returns the verified length. Inputs are
+1 through 1048576 bytes and compression levels 1 through 9. The adapter owns
+all allocations, statements and the connection for one synchronous call.
+The tests force rollback after insert and after corrupting a stored blob.
+
+The host must trust the system SQLite and zstd shared libraries. The package
+digest pins only archive.so. No database survives the invocation. See
+examples/archive/main.atto for the scalar guest and the native-deps directory
+in atto-source.llvm for the cross-repository qualification script.
+
+## Persistent archive fixture
+
+Run `make persistent` with SQLite 3.31+ and zstd development files. This
+builds archive_store.so and tests the database adapter. The operator must
+supply a stable private working directory (owned by the effective user with
+mode 0700), separate from the package store. SQLite uses events.db there.
+The directory and database must remain under exclusive trusted control.
+
+The append.atto example writes a deterministic byte pattern compressed with
+zstd and returns the committed row ID. The verify.atto example checks row 1
+from a fresh helper. These examples do not accept arbitrary SQL or paths.
+Each call owns a connection for its duration. A process-local generation
+counter detects stale handles within the loaded adapter. Each committed row
+persists across process restarts. No connection or pointer crosses the ABI.
+If cancellation races commit, check the database before retrying. Repeating
+an append can create another row.
+
+Tests cover stale and double release, generation exhaustion, an occupied slot,
+bad ownership boundaries, corrupted blobs, transaction rollback and reopen.
+Use only trusted database files. It does not isolate
+untrusted native code or authenticate SQL schemas or the underlying libraries.
+
+### Binary input
+
+For a regular host with an admitted package, the pinned helper accepts
+`call-bytes SYMBOL LENGTH`. Supply the bytes on stdin and close the stream.
+Use canonical decimal lengths from 0 through 16777216. Short input, extra
+bytes or a read error prevent loading the image. The host should impose a
+deadline because a producer can stall before EOF. The adapter receives one
+borrowed view valid only during the call.
+
+`archive_store.append_bytes_blocking` takes 0 through 1048576 bytes and
+returns a positive row ID. To check the row after reopening, pass
+`verify_bytes_blocking` the ID as eight little-endian bytes followed by the
+original payload. Success returns its length, including zero. The adapter
+compares decompressed bytes exactly. Treat the input as opaque binary data.
+
+```atto
+import store from "native:archive_store";
+pub fnc main(Bytes payload): int { return store.append_bytes_blocking(payload); }
+```

@@ -6,11 +6,17 @@
     (void)g; (void)key; (void)a; (void)b; (void)out; return ATTO_DENIED; }
 DENY(atto_call_static)
 DENY(atto_call_dynamic)
+int32_t atto_call_bytes(const atto_grant_v1 *g, const char *key,
+                        const atto_bytes_v1 *view, int64_t *out) {
+    (void)g; (void)key; (void)view; (void)out;
+    return ATTO_DENIED;
+}
 #else
 #include <string.h>
 #include <stddef.h>
 #if defined(__linux__) && !defined(ATTO_STATIC_ONLY)
 #include <dlfcn.h>
+#include <link.h>
 #include <fcntl.h>
 #include <stdio.h>
 #endif
@@ -33,11 +39,19 @@ static int admit(const atto_grant_v1 *g, const char *key, int64_t *out) {
 }
 
 static int32_t dispatch(const atto_module_v1 *m, const char *package,
-                        const char *key, int64_t a, int64_t b, int64_t *out) {
-    if (!m || m->major != ATTO_DEP_MAJOR || m->minor > ATTO_DEP_MINOR ||
-        m->struct_size < sizeof(*m) || !m->count || m->count > ATTO_DEP_LIMIT ||
-        !identifier(m->name) || strcmp(m->name, package) || !m->exports)
+                        const char *key, int64_t a, int64_t b, int64_t *out,
+                        const atto_bytes_v1 *view) {
+    if (!m || m->major != ATTO_DEP_MAJOR || m->minor > ATTO_DEP_BYTES_MINOR ||
+        m->struct_size < sizeof(*m) || m->count > ATTO_DEP_LIMIT ||
+        !identifier(m->name) || strcmp(m->name, package) || (m->count && !m->exports))
         return ATTO_BAD_ABI;
+    const atto_bytes_module_v1 *ext = NULL;
+    if (m->minor == ATTO_DEP_BYTES_MINOR) {
+        if (m->struct_size < sizeof(*ext)) return ATTO_BAD_ABI;
+        ext = (const atto_bytes_module_v1 *)m;
+        if (!ext->byte_exports || !ext->byte_count ||
+            ext->byte_count > ATTO_DEP_LIMIT - m->count) return ATTO_BAD_ABI;
+    } else if (!m->count) return ATTO_BAD_ABI;
     atto_binary_v1 call = NULL;
     for (uint32_t i = 0; i < m->count; ++i) {
         const atto_export_v1 *e = &m->exports[i];
@@ -47,9 +61,19 @@ static int32_t dispatch(const atto_module_v1 *m, const char *package,
             if (!strcmp(e->name, m->exports[j].name)) return ATTO_BAD_ABI;
         if (!strcmp(key, e->name)) call = e->invoke;
     }
-    if (!call) return ATTO_MISSING;
+    atto_bytes_fn_v1 bytes = NULL;
+    for (uint32_t i = 0; ext && i < ext->byte_count; ++i) {
+        const atto_bytes_export_v1 *e = &ext->byte_exports[i];
+        if (!identifier(e->name) || !e->invoke) return ATTO_BAD_ABI;
+        for (uint32_t j = 0; j < m->count; ++j)
+            if (!strcmp(e->name, m->exports[j].name)) return ATTO_BAD_ABI;
+        for (uint32_t j = 0; j < i; ++j)
+            if (!strcmp(e->name, ext->byte_exports[j].name)) return ATTO_BAD_ABI;
+        if (!strcmp(key, e->name)) bytes = e->invoke;
+    }
+    if (view ? !bytes : !call) return ATTO_MISSING;
     int64_t result = 0;
-    if (call(a, b, &result)) return ATTO_CALL_ERROR;
+    if (view ? bytes(view, &result) : call(a, b, &result)) return ATTO_CALL_ERROR;
     *out = result;
     return ATTO_OK;
 }
@@ -59,11 +83,11 @@ int32_t atto_call_static(const atto_grant_v1 *g, const char *key,
     int rc = admit(g, key, out);
     if (rc) return rc;
     if (!g->linked || g->fd != -1) return ATTO_DENIED;
-    return dispatch(g->linked(), g->package, key, a, b, out);
+    return dispatch(g->linked(), g->package, key, a, b, out, NULL);
 }
 
-int32_t atto_call_dynamic(const atto_grant_v1 *g, const char *key,
-                          int64_t a, int64_t b, int64_t *out) {
+static int32_t dynamic_call(const atto_grant_v1 *g, const char *key,
+                            int64_t a, int64_t b, int64_t *out, const atto_bytes_v1 *view) {
     int rc = admit(g, key, out);
     if (rc) return rc;
 #if defined(__linux__) && !defined(ATTO_STATIC_ONLY)
@@ -76,15 +100,40 @@ int32_t atto_call_dynamic(const atto_grant_v1 *g, const char *key,
     void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!handle) return ATTO_LOAD_ERROR;
     void *sym = dlsym(handle, "atto_dep_query_v1");
+    // dlsym also searches dependencies. Only the primary image may
+    // supply the module entry point. Constructors have already run.
+    struct link_map *primary = NULL;
+    Dl_info origin;
+    if (!sym || dlinfo(handle, RTLD_DI_LINKMAP, &primary) != 0 || !primary ||
+        !dladdr(sym, &origin) || (uintptr_t)origin.dli_fbase != primary->l_addr) {
+        dlclose(handle);
+        return ATTO_BAD_ABI;
+    }
     atto_query_v1 query = NULL;
     _Static_assert(sizeof query == sizeof sym, "unsupported function pointers");
     memcpy(&query, &sym, sizeof query);
-    rc = query ? dispatch(query(), g->package, key, a, b, out) : ATTO_BAD_ABI;
+    rc = query ? dispatch(query(), g->package, key, a, b, out, view) : ATTO_BAD_ABI;
     dlclose(handle);
     return rc;
 #else
-    (void)a; (void)b;
+    (void)a; (void)b; (void)view;
     return ATTO_DENIED;
 #endif
+}
+
+int32_t atto_call_dynamic(const atto_grant_v1 *g, const char *key,
+                          int64_t a, int64_t b, int64_t *out) {
+    return dynamic_call(g, key, a, b, out, NULL);
+}
+
+int32_t atto_call_bytes(const atto_grant_v1 *g, const char *key,
+                        const atto_bytes_v1 *view, int64_t *out) {
+    int rc = admit(g, key, out);
+    if (rc) return rc;
+    if (!view || view->length > ATTO_DEP_BYTES_LIMIT ||
+        (view->length && !view->data)) return ATTO_INVALID;
+    if (!g->linked) return dynamic_call(g, key, 0, 0, out, view);
+    if (g->fd != -1) return ATTO_DENIED;
+    return dispatch(g->linked(), g->package, key, 0, 0, out, view);
 }
 #endif

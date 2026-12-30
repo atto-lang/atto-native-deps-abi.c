@@ -10,6 +10,11 @@ all:
 	$(CXX) -std=c++17 $(WARN) -shared -fPIC examples/checked.cpp -o build/checked.so
 	$(C) -shared -fPIC examples/bits.c examples/$(ARCH).S -o build/bits.so
 test: all
+	$(C) -shared -fPIC examples/bytes.c -o build/bytes.so
+	$(C) src/abi.c examples/bytes.c tests/bytes.c -ldl -o build/bytes
+	./build/bytes
+	$(C) -DATTO_TENANT_ONLY src/abi.c tests/bytes.c -o build/tenant-bytes
+	./build/tenant-bytes
 	$(C) -DATTO_STATIC_ONLY src/abi.c tests/static.c examples/math.c -o build/static
 	./build/static
 	$(C) -DATTO_TENANT_ONLY src/abi.c tests/static.c -o build/tenant
@@ -24,3 +29,17 @@ test: all
 	python3 tests/packages.py
 sanitize:
 	$(MAKE) test EXTRA="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -no-pie"
+
+# Optional real-library qualification. Requires SQLite and zstd development files.
+ARCHIVE_LIBS ?= -lsqlite3 -lzstd
+.PHONY: archive
+archive: all
+	$(C) $(CPPFLAGS) -fPIC -shared examples/archive/archive.c -Wl,-z,defs $(ARCHIVE_LIBS) -o build/archive.so
+	$(C) $(CPPFLAGS) -DATTO_STATIC_ONLY tests/archive.c src/abi.c $(ARCHIVE_LIBS) -o build/archive-test
+	./build/archive-test
+
+.PHONY: persistent
+persistent: all
+	$(C) $(CPPFLAGS) -fPIC -shared examples/archive/persistent.c -Wl,-z,defs $(ARCHIVE_LIBS) -o build/archive_store.so
+	$(C) $(CPPFLAGS) -DATTO_STATIC_ONLY tests/persistent.c src/abi.c $(ARCHIVE_LIBS) -o build/persistent-test
+	./build/persistent-test

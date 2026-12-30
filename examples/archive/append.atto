@@ -1,0 +1,5 @@
+import store from "native:archive_store";
+
+pub fnc main(): int {
+    return store.append_blocking(4096, 3);
+}

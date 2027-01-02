@@ -231,3 +231,37 @@ Each comparison resets the statement and clears its bindings. Close the
 statement before the connection. Stale generations and parent-first close
 requests fail. Generations are unique within one loaded worker image and
 retire at INT64_MAX. Never carry a generation into a replacement worker.
+
+## Returning bytes from a trusted module
+
+Minor 2 adds an optional Bytes to Bytes signature. See examples/reverse.c
+for a module with only a buffer table. Older runtimes reject this minor.
+Set struct_size to the size of the complete atto_buffer_module_v1. Return
+the address of base.base. Scalar and integer-returning byte tables can
+both be empty. All export names must be distinct across the three tables.
+
+Call atto_call_buffer with a linked query or sealed image, an input view
+(up to 16 MiB), caller-owned destination (up to 1 MiB), capacity and a
+separate uint64_t length slot. The module borrows zeroed temporary storage
+and must set the length even for an empty result. The host copies the
+declared prefix only after successful return, length validation and any
+dynamic unload. No pointers cross the call lifetime. No retry occurs.
+This contract assumes trusted native code that respects the capacity.
+It cannot contain arbitrary memory writes by a native module.
+
+After make test, install and call the example on a regular Linux host.
+
+```sh
+store=$(mktemp -d)
+digest=$(sha256sum build/reverse.so | cut -d' ' -f1)
+reverse_host() { build/pinned regular reverse reverse "$digest" "$store" "$@"; }
+reverse_host install build/reverse.so
+printf abc | reverse_host call-buffer reverse_blocking 3 | od -An -tx1
+# 03 00 00 00 63 62 61
+```
+
+The one-shot helper expects the exact input length and EOF. Reserve
+stdout for a single little-endian uint32 length followed by the result.
+Consumers must check successful process exit, the limit, and exact frame
+length before publishing any bytes. Apply a host deadline. This command
+does not enable buffer results in serve-bytes or tenant builds.

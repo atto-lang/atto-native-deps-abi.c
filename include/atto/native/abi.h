@@ -43,6 +43,23 @@ typedef struct {
     const atto_bytes_export_v1 *byte_exports;
 } atto_bytes_module_v1;
 
+/* Minor 2 adds synchronous Bytes -> Bytes. Output storage is borrowed
+   for this call only. On success set *written, including for empty output.
+   Never retain any host pointer or write beyond capacity. */
+#define ATTO_DEP_BUFFER_MINOR 2u
+#define ATTO_DEP_BUFFER_LIMIT (1024u * 1024u)
+typedef int32_t (*atto_buffer_fn_v1)(const atto_bytes_v1 *, uint8_t *data,
+                                     uint64_t capacity, uint64_t *written);
+typedef struct {
+    const char *name;
+    atto_buffer_fn_v1 invoke;
+} atto_buffer_export_v1;
+typedef struct {
+    atto_bytes_module_v1 base;
+    uint32_t buffer_count;
+    const atto_buffer_export_v1 *buffer_exports;
+} atto_buffer_module_v1;
+
 typedef const atto_module_v1 *(*atto_query_v1)(void);
 const atto_module_v1 *atto_dep_query_v1(void);
 
@@ -61,6 +78,10 @@ typedef struct {
     atto_query_v1 linked;
 } atto_grant_v1;
 
+/* Caller supplies writable, disjoint data and written storage. Both
+   remain unchanged on failure. NULL data is legal for zero capacity. */
+int32_t atto_call_buffer(const atto_grant_v1 *, const char *, const atto_bytes_v1 *,
+                         uint8_t *data, uint64_t capacity, uint64_t *written);
 int32_t atto_call_bytes(const atto_grant_v1 *, const char *, const atto_bytes_v1 *, int64_t *);
 int32_t atto_call_static(const atto_grant_v1 *, const char *, int64_t, int64_t, int64_t *);
 int32_t atto_call_dynamic(const atto_grant_v1 *, const char *, int64_t, int64_t, int64_t *);

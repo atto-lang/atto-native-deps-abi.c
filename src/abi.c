@@ -15,7 +15,13 @@ int32_t atto_call_bytes(const atto_grant_v1 *g, const char *key,
     (void)g; (void)key; (void)view; (void)out;
     return ATTO_DENIED;
 }
+int32_t atto_call_buffer(const atto_grant_v1 *g, const char *key,
+                         const atto_bytes_v1 *view, uint8_t *data, uint64_t cap, uint64_t *written) {
+    (void)g; (void)key; (void)view; (void)data; (void)cap; (void)written;
+    return ATTO_DENIED;
+}
 #else
+#include <stdlib.h>
 #include <string.h>
 #include <stddef.h>
 #if defined(__linux__) && !defined(ATTO_STATIC_ONLY)
@@ -42,18 +48,25 @@ static int admit(const atto_grant_v1 *g, const char *key, int64_t *out) {
     return out && identifier(g->package) && identifier(key) ? ATTO_OK : ATTO_INVALID;
 }
 
+struct buffer_call {
+    const atto_bytes_v1 *view;
+    uint8_t *scratch;
+    uint64_t capacity, written;
+};
+
 static int32_t dispatch(const atto_module_v1 *m, const char *package,
                         const char *key, int64_t a, int64_t b, int64_t *out,
-                        const atto_bytes_v1 *view) {
-    if (!m || m->major != ATTO_DEP_MAJOR || m->minor > ATTO_DEP_BYTES_MINOR ||
+                        const atto_bytes_v1 *view, struct buffer_call *buffer) {
+    if (!m || m->major != ATTO_DEP_MAJOR || m->minor > ATTO_DEP_BUFFER_MINOR ||
         m->struct_size < sizeof(*m) || m->count > ATTO_DEP_LIMIT ||
         !identifier(m->name) || strcmp(m->name, package) || (m->count && !m->exports))
         return ATTO_BAD_ABI;
     const atto_bytes_module_v1 *ext = NULL;
-    if (m->minor == ATTO_DEP_BYTES_MINOR) {
+    if (m->minor >= ATTO_DEP_BYTES_MINOR) {
         if (m->struct_size < sizeof(*ext)) return ATTO_BAD_ABI;
         ext = (const atto_bytes_module_v1 *)m;
-        if (!ext->byte_exports || !ext->byte_count ||
+        if ((ext->byte_count && !ext->byte_exports) ||
+            (!ext->byte_count && m->minor == ATTO_DEP_BYTES_MINOR) ||
             ext->byte_count > ATTO_DEP_LIMIT - m->count) return ATTO_BAD_ABI;
     } else if (!m->count) return ATTO_BAD_ABI;
     atto_binary_v1 call = NULL;
@@ -75,6 +88,30 @@ static int32_t dispatch(const atto_module_v1 *m, const char *package,
             if (!strcmp(e->name, ext->byte_exports[j].name)) return ATTO_BAD_ABI;
         if (!strcmp(key, e->name)) bytes = e->invoke;
     }
+    atto_buffer_fn_v1 transform = NULL;
+    if (m->minor == ATTO_DEP_BUFFER_MINOR) {
+        const atto_buffer_module_v1 *mod = (const atto_buffer_module_v1 *)ext;
+        if (m->struct_size < sizeof(*mod) || !mod->buffer_exports || !mod->buffer_count ||
+            mod->buffer_count > ATTO_DEP_LIMIT - m->count - ext->byte_count)
+            return ATTO_BAD_ABI;
+        for (uint32_t i = 0; i < mod->buffer_count; ++i) {
+            const atto_buffer_export_v1 *e = &mod->buffer_exports[i];
+            if (!identifier(e->name) || !e->invoke) return ATTO_BAD_ABI;
+            for (uint32_t j = 0; j < m->count; ++j)
+                if (!strcmp(e->name, m->exports[j].name)) return ATTO_BAD_ABI;
+            for (uint32_t j = 0; j < ext->byte_count; ++j)
+                if (!strcmp(e->name, ext->byte_exports[j].name)) return ATTO_BAD_ABI;
+            for (uint32_t j = 0; j < i; ++j)
+                if (!strcmp(e->name, mod->buffer_exports[j].name)) return ATTO_BAD_ABI;
+            if (!strcmp(key, e->name)) transform = e->invoke;
+        }
+    }
+    if (buffer) {
+        if (!transform) return ATTO_MISSING;
+        if (transform(view, buffer->scratch, buffer->capacity, &buffer->written) ||
+            buffer->written > buffer->capacity) return ATTO_CALL_ERROR;
+        return ATTO_OK;
+    }
     if (view ? !bytes : !call) return ATTO_MISSING;
     int64_t result = 0;
     if (view ? bytes(view, &result) : call(a, b, &result)) return ATTO_CALL_ERROR;
@@ -87,7 +124,7 @@ int32_t atto_call_static(const atto_grant_v1 *g, const char *key,
     int rc = admit(g, key, out);
     if (rc) return rc;
     if (!g->linked || g->fd != -1) return ATTO_DENIED;
-    return dispatch(g->linked(), g->package, key, a, b, out, NULL);
+    return dispatch(g->linked(), g->package, key, a, b, out, NULL, NULL);
 }
 
 int32_t atto_with_module(const atto_grant_v1 *g, const char *key, atto_loaded_fn fn, void *ctx) {
@@ -134,7 +171,7 @@ struct invocation {
 
 static int32_t invoke_once(const atto_grant_v1 *bound, const char *key, void *ctx) {
     struct invocation *call = ctx;
-    return dispatch(bound->linked(), bound->package, key, call->a, call->b, call->out, call->view);
+    return dispatch(bound->linked(), bound->package, key, call->a, call->b, call->out, call->view, NULL);
 }
 
 static int32_t dynamic_call(const atto_grant_v1 *g, const char *key,
@@ -158,6 +195,32 @@ int32_t atto_call_bytes(const atto_grant_v1 *g, const char *key,
         (view->length && !view->data)) return ATTO_INVALID;
     if (!g->linked) return dynamic_call(g, key, 0, 0, out, view);
     if (g->fd != -1) return ATTO_DENIED;
-    return dispatch(g->linked(), g->package, key, 0, 0, out, view);
+    return dispatch(g->linked(), g->package, key, 0, 0, out, view, NULL);
+}
+
+static int32_t invoke_buffer(const atto_grant_v1 *bound, const char *key, void *ctx) {
+    struct buffer_call *b = ctx;
+    return dispatch(bound->linked(), bound->package, key, 0, 0, NULL, b->view, b);
+}
+
+int32_t atto_call_buffer(const atto_grant_v1 *g, const char *key,
+                         const atto_bytes_v1 *view, uint8_t *data, uint64_t cap, uint64_t *written) {
+    int64_t unused;
+    int rc = admit(g, key, &unused);
+    if (rc) return rc;
+    if (!view || view->length > ATTO_DEP_BYTES_LIMIT || (view->length && !view->data) ||
+        !written || cap > ATTO_DEP_BUFFER_LIMIT || (cap && !data)) return ATTO_INVALID;
+    if (g->linked && g->fd != -1) return ATTO_DENIED;
+    // Stage output until the callback and dynamic unload both succeed.
+    // A missing length remains invalid even for a zero-capacity call.
+    struct buffer_call b = {view, calloc(cap ? (size_t)cap : 1, 1), cap, UINT64_MAX};
+    if (!b.scratch) return ATTO_CALL_ERROR;
+    rc = g->linked ? invoke_buffer(g, key, &b) : atto_with_module(g, key, invoke_buffer, &b);
+    if (!rc) {
+        if (b.written) memcpy(data, b.scratch, (size_t)b.written);
+        *written = b.written;
+    }
+    free(b.scratch);
+    return rc;
 }
 #endif

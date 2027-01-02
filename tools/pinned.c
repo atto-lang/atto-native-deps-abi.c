@@ -115,8 +115,10 @@ int main(int argc, char **argv) {
     if (worker && (fcntl(STDIN_FILENO, F_GETFD) < 0 || fcntl(STDOUT_FILENO, F_GETFD) < 0))
         fail("missing worker stream");
     int bytes = argc == 9 && !strcmp(argv[6], "call-bytes");
+    int buffer = argc == 9 && !strcmp(argv[6], "call-buffer");
+    if (buffer && fcntl(STDOUT_FILENO, F_GETFD) < 0) fail("missing output stream");
     size_t length = 0;
-    if (bytes) {
+    if (bytes || buffer) {
         const char *n = argv[8];
         if (!*n || (*n == '0' && n[1]) || n[strspn(n, "0123456789")] ||
             number(n) > ATTO_DEP_BYTES_LIMIT || fcntl(STDIN_FILENO, F_GETFD) < 0)
@@ -146,7 +148,7 @@ int main(int argc, char **argv) {
         close(dir);
         return 0;
     }
-    if (!worker && !bytes && (argc != 10 || strcmp(argv[6], "call"))) fail("invalid command");
+    if (!worker && !bytes && !buffer && (argc != 10 || strcmp(argv[6], "call"))) fail("invalid command");
     int64_t result;
     int fd = verified(openat(dir, hash, flags), hash);
     close(dir);
@@ -161,7 +163,7 @@ int main(int argc, char **argv) {
         close(fd);
         return rc;
     }
-    if (bytes) {
+    if (bytes || buffer) {
         // Finish framing before dlopen can execute any module constructor.
         uint8_t *data = malloc(length ? length : 1);
         if (!data) fail("byte allocation failed");
@@ -170,6 +172,21 @@ int main(int argc, char **argv) {
             fail("byte length mismatch");
         }
         atto_bytes_v1 view = {data, length};
+        if (buffer) {
+            uint8_t *out = malloc(ATTO_DEP_BUFFER_LIMIT);
+            if (!out) fail("output allocation failed");
+            uint64_t n;
+            rc = atto_call_buffer(&grant, argv[7], &view, out, ATTO_DEP_BUFFER_LIMIT, &n);
+            if (!rc) {
+                uint8_t header[4] = {n, n >> 8, n >> 16, n >> 24};
+                if (fwrite(header, 1, 4, stdout) != 4 || fwrite(out, 1, n, stdout) != n ||
+                    fflush(stdout)) rc = ATTO_CALL_ERROR;
+            }
+            free(out);
+            free(data);
+            close(fd);
+            return rc;
+        }
         rc = atto_call_bytes(&grant, argv[7], &view, &result);
         free(data);
     } else {

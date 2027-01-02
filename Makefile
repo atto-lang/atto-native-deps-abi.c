@@ -10,6 +10,11 @@ all:
 	$(CXX) -std=c++17 $(WARN) -shared -fPIC examples/checked.cpp -o build/checked.so
 	$(C) -shared -fPIC examples/bits.c examples/$(ARCH).S -o build/bits.so
 test: all
+	$(C) -shared -fPIC examples/reverse.c -o build/reverse.so
+	$(C) -DATTO_STATIC_ONLY src/abi.c examples/reverse.c tests/buffer.c -o build/buffer
+	./build/buffer
+	$(C) -DATTO_TENANT_ONLY src/abi.c tests/buffer.c -o build/tenant-buffer
+	./build/tenant-buffer
 	$(C) -shared -fPIC examples/bytes.c -o build/bytes.so
 	$(C) src/abi.c examples/bytes.c tests/bytes.c -ldl -o build/bytes
 	./build/bytes
@@ -24,6 +29,7 @@ test: all
 	$(C) src/abi.c tests/deny.c -ldl -o build/deny
 	./build/deny
 	rc=0; ./build/deny positive || rc=$$?; test $$rc = 99
+	python3 tests/buffer.py
 	sh tests/pinned.sh
 	python3 tests/worker.py
 	sh tests/bind.sh

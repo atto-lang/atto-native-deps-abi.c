@@ -265,3 +265,24 @@ stdout for a single little-endian uint32 length followed by the result.
 Consumers must check successful process exit, the limit, and exact frame
 length before publishing any bytes. Apply a host deadline. This command
 does not enable buffer results in serve-bytes or tenant builds.
+
+### An assembly-backed byte export
+
+`make test` builds build/rotate.so on Linux x86-64 and AArch64. The C
+descriptor in examples/rotate.c checks capacity and calls the hidden
+routine in examples/rotate.S. It rotates each input byte left by one bit.
+For example, 0x80 becomes 0x01. No borrowed pointer survives the call.
+
+```atto
+import codec from "native:rotate_codec";
+pub fnc main(Bytes data): Bytes {
+    return codec.rotate_left_blocking(data);
+}
+```
+
+Use the regular host's ABI 1.2 lock with package `rotate_codec`, symbol
+`rotate_left_blocking`, signature `bytes->bytes`, the target and the
+approved image digest. Install the compiled image through the same host
+workflow as reverse.so. The guest imports a named package. Raw assembly
+files and paths are never import operands. Tenant builds must omit the
+module, checker and launcher.

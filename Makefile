@@ -10,6 +10,10 @@ all:
 	$(CXX) -std=c++17 $(WARN) -shared -fPIC examples/checked.cpp -o build/checked.so
 	$(C) -shared -fPIC examples/bits.c examples/$(ARCH).S -o build/bits.so
 test: all
+	$(C) -shared -fPIC examples/rotate.c examples/rotate.S -o build/rotate.so
+	$(C) -DATTO_STATIC_ONLY src/abi.c examples/rotate.c examples/rotate.S tests/rotate.c -o build/rotate
+	./build/rotate
+	! nm -D --defined-only build/rotate.so | grep -w rotate_octets
 	$(C) -shared -fPIC examples/reverse.c -o build/reverse.so
 	$(C) -DATTO_STATIC_ONLY src/abi.c examples/reverse.c tests/buffer.c -o build/buffer
 	./build/buffer
